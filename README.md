@@ -26,7 +26,7 @@ numbers and the go or no-go for each gate are in [`docs/RESULTS.md`](docs/RESULT
 |---|---|
 | `cell_gateway` passes its host tests with MSVC, with and without AddressSanitizer | Any GCC or ESP32-S3 build of it that was linked or run |
 | A simulated phone registers and calls a SIP echo stub through the real gateway code | Any real phone, SIP app, pocket-dial or network stack |
-| A link model reproduces, within 15 %, figures recorded from upstream's own host model | Anything measured on a radio: every radio figure is a model |
+| A link model roughly matches figures noted from a temporary run of upstream's host code, which is not kept here. The published results use a different grant setting, checked only by hand against the source | Anything measured on a radio: every radio figure is a model |
 | | The tower forwarding hook, the tunnel to it and the LAN adapter: none is written |
 
 ## What is here
