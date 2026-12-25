@@ -41,6 +41,7 @@
 #define CG_ICMP_ERROR_MAX       576u    /* a longer ICMP error is cut to this before it is forwarded */
 #define CG_MAX_DATAGRAM         4096u   /* largest IPv4 packet accepted or reassembled, header included */
 #define CG_REASSEMBLY_PER_SIDE  2u      /* datagrams in reassembly at once, per input side */
+#define CG_REASSEMBLY_IDLE_MS   1000u   /* phone side: a slot idle this long gives way when all are busy */
 #define CG_VOICE_QUEUE_DEPTH    8u      /* datagrams per output side */
 #define CG_VOICE_MAX_BYTES      640u    /* a larger "voice" datagram is queued as CG_CLASS_OTHER */
 #define CG_SIP_QUEUE_DEPTH      4u      /* datagrams per output side, each up to CG_MAX_DATAGRAM */
@@ -163,6 +164,7 @@ typedef struct {
     uint32_t voice_dropped_oldest[CG_SIDE_COUNT]; /* by output side: a full voice queue */
     uint32_t voice_dropped_stale[CG_SIDE_COUNT];  /* by output side: older than voice_max_age_ms */
     uint32_t errors_suppressed;                   /* ICMP errors and RSTs withheld by the rate cap */
+    uint32_t reassembly_evicted;                  /* incomplete phone datagrams given up for a newer one (step 4) */
 } cg_stats_t;
 
 typedef struct cg cg_t;
@@ -205,9 +207,13 @@ cg_status_t cg_init(cg_storage_t *storage, const cg_config_t *config, cg_t **out
  *     are matched by source, destination, protocol and identification, per input side. An exact duplicate is
  *     ignored (FRAGMENT_HELD). A partial overlap, the same range with different bytes, a second final fragment with
  *     a different end, or data past the end discards the datagram (DROP_FRAGMENT). Over CG_MAX_DATAGRAM: TOO_BIG,
- *     datagram discarded. No free slot: TABLE_FULL. A slot older than reassembly_timeout_ms is free. No ICMP is
- *     generated for a timeout. Once complete, the whole datagram continues at step 5 and the verdict of this call is
- *     the datagram's. A permitted LAN host, or one spoofing its address, can still fill the slots.
+ *     datagram discarded. A slot older than reassembly_timeout_ms is free. When every slot of the phone side is busy
+ *     and a new datagram arrives, the one that has stored nothing for longest is discarded to make room, if that is
+ *     at least CG_REASSEMBLY_IDLE_MS (an exact duplicate stores nothing), and reassembly_evicted counts it; so lost
+ *     fragments do not stall the phone's later datagrams for the whole timeout. The LAN side never discards one early:
+ *     its senders are several, and one must not push another out. No free slot: TABLE_FULL. No ICMP is generated for
+ *     a timeout or an eviction. Once complete, the whole datagram continues at step 5 and the verdict of this call is
+ *     the datagram's. A permitted LAN host, or one spoofing its address, can still fill the LAN slots.
  *  5. Transport. ICMP: at least 8 bytes, checksum right. UDP: length field equal to the IP payload, checksum
  *     right unless 0. TCP: data offset 5 or more and within the segment, checksum right, options well formed.
  *     Any other protocol: UNSUPPORTED.

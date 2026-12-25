@@ -14,6 +14,10 @@ The schedule that follows upstream (paths relative to third_party/NoModem/compon
   - a missing STATUS: the polled block again after 20 frames, then every fifth time   core/tower_conn.c:170-219
   - host_model_grant: upstream's air model instead of the first two rules             core/host/conn_test.c:228-265
 
+The rewrite presets (grant_blocks_dl False) drop those scheduling rules, and by default also put a downlink block and
+a granted uplink capture in one frame, which upstream does not (enb/m4/enb_m4.c:286-290 and :424-425,
+enb/proto_stream/enb_stream.c:568-575). block_with_capture=False forbids that.
+
 Simplifications, all in the model's favour unless said otherwise: a transport block is lost or received whole (no
 HARQ); DCIs, scheduling requests and the tower's own STATUS are never lost; decode takes a whole number of frames;
 building a control region or the PBCH takes no time; the link never gives up; the gateway, the tunnel to the tower and
@@ -95,6 +99,7 @@ class LinkConfig:
     ul_loss: float = 0.0
     ul_recovery_frames: int = 20    # assumed
     queue: str = "gateway"          # downlink sender queue: "gateway", or "tower" (448 bytes, drop tail)
+    block_with_capture: bool = True  # rewrite presets only: False gives each frame a block or a granted capture
 
 
 def _tower(name, decode_frames, **changes):
@@ -547,6 +552,39 @@ class Link:
             self._schedule_grant(n)
         self._pump(n, now)
 
+    # ---- the scheduler of a rewrite
+
+    def _downlink_first(self, now):
+        """Whether the oldest packet waiting at the tower is at least as old as the phone's. A saturating or outside
+        sender at the tower that shows no packet yet counts as queued now; a saturating phone with none yet goes
+        first, since its packets are made only when it is granted."""
+        if self._tx is not None:
+            waiting = self._tx.packet.t_us
+        elif self.c.queue == "tower":
+            waiting = self._tower._items[0][0].packet.t_us if self._tower._items else None
+        else:
+            head = self._voice.head(now) or (self._other[0] if self._other else None)
+            waiting = None if head is None else head.t_us
+        if waiting is None:
+            if "dl" not in self._saturate and self.dl_source is None:
+                return False
+            waiting = now
+        if self._buffer:
+            return waiting <= self._buffer[0].packet.t_us
+        return "ul" not in self._saturate
+
+    def _schedule_rewrite(self, n, now):
+        """Frame n + 1: a grant when the phone has data and, each period, a block. Without block_with_capture only one
+        of the two, and the side whose oldest packet has waited longer gets it. That rule is this model's, chosen to
+        favour the design: with fixed priority or strict turns rewrite_2f loses one direction at 30 ms too."""
+        shared = self.c.block_with_capture
+        grant = self._phone_has_data(n)
+        if n >= self._until and (shared or not grant or self._downlink_first(now)):
+            if self._decide_dl(n, now) is not None and not shared:
+                grant = False
+        if grant:
+            self._grants.add(n + 1)
+
     # ---- the phone
 
     def _phone_has_data(self, n):
@@ -654,11 +692,8 @@ class Link:
             self._granted[n] = self._build_ul(n)
         elif current and n >= self._until and not self._decoding:
             self._sr_wake(n, start + SR_US)
-        if not current:                     # a rewrite: a new grant and, each period, a block, in every frame
-            if self._phone_has_data(n):
-                self._grants.add(n + 1)
-            if n >= self._until:
-                self._decide_dl(n, start + SR_US)
+        if not current:
+            self._schedule_rewrite(n, start + SR_US)
         block = self._air.pop(n, None)
         if block is not None:
             self._inject(start + DL_END_US)
@@ -819,6 +854,11 @@ def build_report(seed, seconds, block_loss):
         both = saturate(preset, "both", 254, seconds, seed)
         capacity[name] = {"dl": saturate(preset, "dl", 254, seconds, seed),
                           "ul": saturate(preset, "ul", 254, seconds, seed), "both_dl": both[0], "both_ul": both[1]}
+    unshared = {}
+    for name in ("rewrite_2f", "rewrite_1384"):
+        config = dataclasses.replace(PRESETS[name], block_with_capture=False, dl_loss=block_loss, ul_loss=block_loss)
+        unshared[name] = [_label(c) for c in CODECS
+                          if c.pbx_relayable and c.ie is not None and g1_pass(c, run_call(c, config, seconds, seed))]
     current = [n for n in ("tower_d0", "tower_d1", "tower_d2") if passing[n]]
     hypothetical = [n for n in ("tower_um", "rewrite_2f", "rewrite_1384") if passing[n]]
     verdict = [
@@ -826,6 +866,8 @@ def build_report(seed, seconds, block_loss):
         (f"meets the G1 numbers in {', '.join(current)}." if current else "FAILS G1: no codec pocket-dial relays."),
         "Hypothetical presets that meet the numbers: " +
         ("; ".join(f"{n} ({', '.join(passing[n])})" for n in hypothetical) if hypothetical else "none") + ".",
+        "With a data block and a granted capture kept in different frames, as today's code keeps them: " +
+        "; ".join(f"{n} ({', '.join(v) or 'nothing passes'})" for n, v in unshared.items()) + ".",
         "G1 itself is not passed: it also needs a named, buildable set of tower changes, and no preset is one.",
     ]
     if without_plc:
@@ -841,6 +883,12 @@ def build_report(seed, seconds, block_loss):
         "3.3 ms of core 0 (enb_stream.h:65) and the PBCH about 3 ms a frame (enb_stream.c:786): about 7.8 to 9.6 ms "
         "of each 10 ms for rewrite_1384, and 13.2 to 15.9 ms of each 20 ms for rewrite_2f with G.711 at 20 ms, before "
         "decoding, encoding and staging (from source figures, not measured). No replacement has been shown.",
+        "rewrite_2f and rewrite_1384 also put a data block (subframe 5) and a granted uplink capture (subframe 6) in "
+        "the same frame. Today's code does not, for reasons of time that a second buffer does not remove: staging the "
+        "subframe-5 overlay takes the whole gap and a grant frame's subframe-2 burst needs it too (enb_m4.c:286-290), "
+        "the grant's frame has no room for the overlay (enb_m4.c:424-425), and the stager leaves it off the subframe 5 "
+        "before a Msg3 capture (enb_stream.c:568-575). Whether this is a limit of the software or of radio and CPU "
+        "timing is not known.",
         "tower_d0 is an optimistic bound: d counts only decoding, and the firmware must also build the grant's "
         "control region (2.4 to 3.3 ms, enb_stream.h:65) within the same frame, which leaves about 0.4 to 1.3 ms to "
         "receive and decode the uplink block. d = 0 is probably not reachable (not measured).",
@@ -853,7 +901,7 @@ def build_report(seed, seconds, block_loss):
         "unusable.",
     ]
     return {"seed": seed, "seconds": seconds, "block_loss": block_loss, "notes": notes, "capacity_254": capacity,
-            "results": results, "g1": {"passing": passing, "verdict": verdict}}
+            "results": results, "g1": {"passing": passing, "passing_unshared": unshared, "verdict": verdict}}
 
 
 def _number(value):

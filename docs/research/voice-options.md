@@ -39,7 +39,7 @@ for the frequencies.
 | | SIP app over data | Native VoLTE with minimal IMS | Circuit-switched fallback |
 |---|---|---|---|
 | Phone dialer works | No, app only | Yes, if the phone enables VoLTE on this PLMN | Would, with a 2G/3G network |
-| Tower changes | Forwarding, larger packets, more capacity | All of those, plus second PDN, dedicated bearer, RLC UM, ROHC, IMS indication, paging | A whole 2G or 3G cell and a CS core |
+| Tower changes | Forwarding, larger packets or a 254-byte link MTU, more capacity | All of those, plus second PDN, dedicated bearer, RLC UM, ROHC, IMS indication, paging | A whole 2G or 3G cell and a CS core |
 | Extra servers | pocket-dial only | IMS core (P/I/S-CSCF, HSS link) and a bridge to pocket-dial | MSC and radio access network |
 | Verdict | Do this | Out of scope | Not available |
 
@@ -175,15 +175,22 @@ SIP messages with SDP are commonly several hundred bytes to more than 1,000 (ass
 from this app and PBX). RFC 3261 18.1.1 expects a congestion-controlled transport above 1,300 bytes
 (<https://www.rfc-editor.org/rfc/rfc3261>), and pocket-dial has only UDP.
 
-With a 254-byte limit **a SIP app cannot be expected even to register**. The tower's address
-configuration sends a DNS server and no MTU (`tower_attach.c:224`), so the phone has no reason to send
-small packets.
+With a 254-byte limit and nothing else changed, **a SIP app cannot be expected even to register**. The tower's
+address configuration sends a DNS server and no MTU (`tower_attach.c:224`), so the phone has no reason to send
+small packets. There are two routes, and neither has been tried on a phone:
+
+- Larger packets in the tower. The SDU, RLC buffer and PDU-count limits (`TOWER_SDU_BYTES`, `TOWER_TX_PDUS`,
+  `tower_attach.h:43-44`; `components/tower/core/CMakeLists.txt`) must rise to carry a 1,500-byte packet.
+- A 254-byte link MTU in the Attach Accept, with the phone fragmenting its own datagrams and the gateway
+  reassembling (ARCHITECTURE 4.3). No tower buffer grows, but the forwarding hook has to pass fragments. Whether
+  any phone accepts an MTU that small is **not verified**.
+
+For either:
 
 - Downlink: the gateway could fragment IP to 254 bytes and leave reassembly to the phone. A 1,000-byte
   message then takes about 5 fragments of 6 blocks each (calc).
-- Uplink: the phone's packets are refused above 254 bytes. **The gateway cannot fix this.** The tower's
-  SDU, RLC buffer and PDU-count limits (`TOWER_SDU_BYTES`, `TOWER_TX_PDUS`, `tower_attach.h:43-44`;
-  `components/tower/core/CMakeLists.txt`) must rise to carry a 1,500-byte packet.
+- Uplink: the phone's packets are refused above 254 bytes, and the gateway, which is behind the tower, cannot
+  change that. One of the two routes above is needed.
 - Toward pocket-dial: it drops non-final fragments under 256 bytes of payload
   (pocket-dial, `docs/ARCHITECTURE.md:338`). **The gateway must reassemble and never pass small
   fragments on.**
@@ -267,7 +274,8 @@ a fork or an upstream change. This is an open decision for the owner.
 
 All radio tests wait for the owner's confirmation of a shielded or cabled setup and frequency permission.
 
-1. Can the tower be changed to carry 1,500-byte packets? Without this there is no SIP.
+1. Does the phone accept a 254-byte link MTU and fragment its own datagrams (ARCHITECTURE 4.3)? If not, can
+   the tower be changed to carry 1,500-byte packets? SIP needs one of the two.
 2. How many blocks per second and what round trip does it really achieve? Upstream's host test
    (`components/tower/core/host/conn_test.c`) simulates the exchange and could answer part of this
    without radio. It was not run here.

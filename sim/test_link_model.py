@@ -232,6 +232,37 @@ class Losses(unittest.TestCase):
         self.assertEqual(result.ul.lost_fraction, 0.0)
 
 
+class SharedFrames(unittest.TestCase):
+    """The rewrite presets also put a data block (subframe 5) and a granted capture (subframe 6) in one frame, which
+    upstream's firmware does not do (enb_m4.c:424-425, enb_stream.c:568-575). block_with_capture=False forbids it."""
+    REWRITES = ("rewrite_2f", "rewrite_1384")
+
+    def test_no_frame_carries_both_when_forbidden(self):
+        for name in self.REWRITES:
+            for shared in (True, False):
+                link = lm.Link(preset(name, block_with_capture=shared), seed=1)
+                link.saturate("dl", 200)
+                link.saturate("ul", 200)
+                link.run(10_000_000)
+                self.assertGreater(min(link.dl_blocks, link.ul_blocks), 100, (name, shared))
+                if shared:          # a grant in nearly every frame and a block at least every second one
+                    self.assertGreater(link.dl_blocks + link.ul_blocks, 1.4 * link.now_frame, name)
+                else:
+                    self.assertLessEqual(link.dl_blocks + link.ul_blocks, link.now_frame, name)
+
+    def test_g711_when_forbidden(self):
+        # A G.711 packet with PDCP is 8 * ptime + 42 bytes each way every ptime / 10 frames; a grant carries 170.
+        # 20 ms: rewrite_2f needs 1 block frame + 202/170 = 2.19 of every 2, rewrite_1384 2 * 202/170 = 2.38 of 2.
+        # 10 ms: 122 bytes a frame, over rewrite_2f's 215 per 2 frames; rewrite_1384 needs 1.44 frames of 1.
+        # 30 ms: rewrite_1384 needs 3.32 of 3; rewrite_2f 282/215 + 282/170 = 2.97 of 3, so it just fits.
+        for name, ptime, fits in (("rewrite_2f", 10, False), ("rewrite_2f", 20, False), ("rewrite_2f", 30, True),
+                                  ("rewrite_1384", 10, False), ("rewrite_1384", 20, False),
+                                  ("rewrite_1384", 30, False)):
+            config = preset(name, block_with_capture=False, dl_loss=0.01, ul_loss=0.01)
+            c = codec("G.711", ptime)
+            self.assertEqual(lm.g1_pass(c, lm.run_call(c, config, 60, 1)), fits, (name, ptime))
+
+
 class OutsideSender(unittest.TestCase):
     """dl_source: the downlink's packets come from a real sender, which is asked only when the link has room."""
 
@@ -394,6 +425,10 @@ class CommandLine(unittest.TestCase):
         # (enb_stream.h:65) and the heap has about 500 bytes to spare (enb_m4.c:700).
         for words in ("2.4 to 3.3 ms", "500 bytes", "second 8.6 KB", "rewrite_2f", "tower_d0 is an optimistic bound"):
             self.assertIn(words, notes)
+        # The third thing that stands against them: a block and a granted capture in one frame.
+        for words in ("same frame", "enb_m4.c:286-290", "enb_m4.c:424-425", "enb_stream.c:568-575"):
+            self.assertIn(words, notes)
+        self.assertEqual(set(doc["g1"]["passing_unshared"]), {"rewrite_2f", "rewrite_1384"})
 
     def test_table(self):
         text = self.run_main("--seconds", "3")
@@ -412,6 +447,31 @@ class Documents(unittest.TestCase):
             self.assertIn(right, text)
         for wrong in ("37 kbit/s", "36.8 kbit/s", "at most one per frame", "at most 100", "about 2.5"):
             self.assertNotIn(wrong, text)
+
+    def read(self, *parts):
+        with open(os.path.join(ROOT, "docs", *parts), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_voice_note_gives_both_routes_to_signalling(self):
+        # ARCHITECTURE 4.3: larger packets in the tower, or a 254-byte link MTU and the phone fragmenting.
+        text = self.read("research", "voice-options.md")
+        for wrong in ("Without this there is no SIP", "The gateway cannot fix this"):
+            self.assertNotIn(wrong, text)
+        for right in ("link MTU", "ARCHITECTURE 4.3"):
+            self.assertIn(right, text)
+
+    def test_results_scores_are_what_the_model_gives(self):
+        """The hypothetical-tower table states the range of R over seeds 1 to 12 at 1 % loss."""
+        table = self.read("RESULTS.md").split("| Hypothetical tower (", 1)[1].split("\n\n", 1)[0]
+        rows = re.findall(r"^\| `(rewrite_\w+)`[^|]*\| (\d+) \| ([\d-]+) \| ([\d-]+) \|", table, re.MULTILINE)
+        self.assertEqual(len(rows), 5)
+        for name, ptime, down, up in rows:
+            config = preset(name, dl_loss=0.01, ul_loss=0.01)
+            calls = [lm.run_call(codec("G.711", int(ptime)), config, 60, seed) for seed in range(1, 13)]
+            for published, side in ((down, "dl"), (up, "ul")):
+                scores = [getattr(call, side).r_factor for call in calls]
+                low, high = f"{min(scores):.0f}", f"{max(scores):.0f}"
+                self.assertEqual(published, low if low == high else f"{low}-{high}", (name, ptime, side))
 
 
 if __name__ == "__main__":

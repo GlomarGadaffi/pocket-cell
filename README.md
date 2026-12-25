@@ -67,7 +67,9 @@ The model's report: `py -3 -B sim/link_model.py` (`python3` on Linux).
 ## Limits of the gateway
 
 One phone. IPv4 only, no IP options, ICMP, TCP and UDP. Datagrams up to 4096 bytes, 32 flows, 8 rules. A new flow
-needs a rule, and packets of a live flow pass in both directions.
+needs a rule, and packets of a live flow pass in both directions. Each side reassembles two datagrams at once.
+On the phone side a datagram that has received nothing for 1 s gives way to a new one, so lost fragments do not
+block the phone; on the LAN side two incomplete datagrams refuse further fragmented ones until the 15 s timeout.
 
 **One exception to the rules:** an ICMP error (types 3, 11, 12) that quotes a live flow is forwarded whoever sends
 it. The sender must know or guess the flow's addresses and ports. At most 576 bytes of it are forwarded, including

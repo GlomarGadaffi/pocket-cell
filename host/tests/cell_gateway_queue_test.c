@@ -172,6 +172,71 @@ static void reassembly_limits(void)
     CHECK_EQ(send_frag(CG_SIDE_PHONE, 0, 232, 1, 16000), CG_V_FRAGMENT_HELD);
 }
 
+/* A fragment of the 600-byte datagram with IP identification `id`: index 0 is the first, 1 the final one. */
+static cg_verdict_t send_half(cg_side_t side, uint16_t id, int index, uint32_t now)
+{
+    if (side == CG_SIDE_PHONE) {
+        (void)make_whole();
+    } else {
+        (void)tk_udp(whole, TK_PBX, TK_PHONE, 5060, 4000, 572);
+    }
+    tk_w16(whole + 4, id);
+    tk_fix_ip(whole);
+    return (index == 0) ? send_frag(side, 0, 232, 1, now) : send_frag(side, 232, 348, 0, now);
+}
+
+/* Lost fragments must not stop the phone's fragmented datagrams for reassembly_timeout_ms (step 4): on the phone side
+ * a slot that has stored nothing for 1000 ms gives way to a new datagram. */
+static void lost_fragments_do_not_stall_the_phone(void)
+{
+    static const uint32_t starts[] = {0u, 0xfffffc00u}; /* the second run crosses the clock wrap */
+    size_t r;
+    for (r = 0; r < 2u; r++) {
+        uint32_t t = starts[r];
+
+        /* two datagrams each lose their second half; 1 ms short of 1 s both slots are still theirs */
+        tk_start_default();
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 1, 0, t), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 2, 0, t + 500u), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 3, 0, t + 999u), CG_V_DROP_TABLE_FULL);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 3, 0, t + 1000u), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(tk_stats().reassembly_evicted, 1);
+        /* the longest idle one (id 1) gave way, not id 2 */
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 2, 1, t + 1000u), CG_V_FORWARDED);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 3, 1, t + 1000u), CG_V_FORWARDED);
+
+        /* a datagram that is still arriving keeps its slot, however old it is */
+        tk_start_default();
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 1, 0, t), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 2, 0, t + 100u), CG_V_FRAGMENT_HELD);
+        (void)make_whole();
+        tk_w16(whole + 4, 1);
+        tk_fix_ip(whole);
+        CHECK_EQ(send_frag(CG_SIDE_PHONE, 232, 232, 1, t + 900u), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 3, 0, t + 1100u), CG_V_FRAGMENT_HELD); /* takes id 2's slot */
+        (void)make_whole();
+        tk_w16(whole + 4, 1);
+        tk_fix_ip(whole);
+        CHECK_EQ(send_frag(CG_SIDE_PHONE, 464, 116, 0, t + 1100u), CG_V_FORWARDED);
+
+        /* an exact duplicate is not progress */
+        tk_start_default();
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 1, 0, t), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 2, 0, t), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 1, 0, t + 900u), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 2, 0, t + 900u), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_PHONE, 3, 0, t + 1000u), CG_V_FRAGMENT_HELD);
+
+        /* the LAN side keeps both slots until reassembly_timeout_ms */
+        tk_start_default();
+        CHECK_EQ(send_half(CG_SIDE_LAN, 1, 0, t), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_LAN, 2, 0, t), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(send_half(CG_SIDE_LAN, 3, 0, t + 15000u), CG_V_DROP_TABLE_FULL);
+        CHECK_EQ(send_half(CG_SIDE_LAN, 3, 0, t + 15001u), CG_V_FRAGMENT_HELD);
+        CHECK_EQ(tk_stats().reassembly_evicted, 0);
+    }
+}
+
 /* Take every packet for the phone, rebuild the datagram from the fragments, compare. */
 static void expect_fragments(const uint8_t *original, size_t n, size_t mtu, uint32_t now)
 {
@@ -427,6 +492,7 @@ int main(void)
     overlaps();
     reassembly_limits();
     stranger_takes_no_slot();
+    lost_fragments_do_not_stall_the_phone();
     output_fragmentation();
     dont_fragment();
     priority_and_depth();

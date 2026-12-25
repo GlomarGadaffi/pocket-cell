@@ -25,27 +25,49 @@ static cg_reasm_t *find_slot(cg_t *gw, cg_side_t side, const uint8_t *packet)
     return NULL;
 }
 
-static cg_reasm_t *new_slot(cg_t *gw, cg_side_t side, const uint8_t *packet, uint32_t now_ms)
+/* A free slot, or on the phone side the longest idle one of at least CG_REASSEMBLY_IDLE_MS, else NULL. */
+static cg_reasm_t *take_slot(cg_t *gw, cg_side_t side, uint32_t now_ms)
 {
+    cg_reasm_t *idle = NULL;
+    uint32_t longest = 0u;
     size_t i;
     for (i = 0; i < CG_REASSEMBLY_PER_SIDE; i++) {
         cg_reasm_t *s = &gw->reasm[side][i];
+        uint32_t age = (uint32_t)(now_ms - s->last_ms);
         if (!s->in_use) {
-            s->in_use = true;
-            s->source = cg_get32(packet + 12);
-            s->destination = cg_get32(packet + 16);
-            s->protocol = packet[9];
-            s->identification = cg_get16(packet + 4);
-            s->start_ms = now_ms;
-            s->total = 0u;
-            s->received = 0u;
-            s->max_end = 0u;
-            memset(s->held, 0, sizeof s->held);
-            memset(s->starts, 0, sizeof s->starts);
             return s;
         }
+        if (age >= CG_REASSEMBLY_IDLE_MS && (idle == NULL || age > longest)) {
+            idle = s;
+            longest = age;
+        }
     }
-    return NULL;
+    if (side != CG_SIDE_PHONE || idle == NULL) {
+        return NULL;
+    }
+    gw->stats.reassembly_evicted++;
+    return idle;
+}
+
+static cg_reasm_t *new_slot(cg_t *gw, cg_side_t side, const uint8_t *packet, uint32_t now_ms)
+{
+    cg_reasm_t *s = take_slot(gw, side, now_ms);
+    if (s == NULL) {
+        return NULL;
+    }
+    s->in_use = true;
+    s->source = cg_get32(packet + 12);
+    s->destination = cg_get32(packet + 16);
+    s->protocol = packet[9];
+    s->identification = cg_get16(packet + 4);
+    s->start_ms = now_ms;
+    s->last_ms = now_ms;
+    s->total = 0u;
+    s->received = 0u;
+    s->max_end = 0u;
+    memset(s->held, 0, sizeof s->held);
+    memset(s->starts, 0, sizeof s->starts);
+    return s;
 }
 
 /* The fragment [offset, end) is the same as one already stored. */
@@ -158,6 +180,7 @@ bool cg_reassemble(cg_t *gw, cg_side_t side, const uint8_t *packet, size_t total
         return false;
     }
     store(s, packet, offset, n, more);
+    s->last_ms = now_ms;
     if (s->total == 0u || s->received != s->total) {
         *verdict = CG_V_FRAGMENT_HELD;
         return false;

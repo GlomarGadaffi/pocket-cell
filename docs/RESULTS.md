@@ -61,12 +61,20 @@ The only rows that meet G1's numbers belong to towers that do not exist:
 |---|--:|--:|--:|--:|
 | `rewrite_2f`: 215 B down every 2 frames, no downlink ACK wait | 20 | 87-88 | 83-86 | 79-87 / 81 |
 | `rewrite_2f` | 30 | 81-85 | 82-85 | 109 / 100 |
-| `rewrite_1384`: 170 B each way every frame | 10 | 87-89 | 86-87 | 69 / 61 |
+| `rewrite_1384`: 170 B each way every frame | 10 | 87-88 | 86-87 | 69 / 61 |
 | `rewrite_1384` | 20 | 82-85 | 82-85 | 89 / 81 |
 | `rewrite_1384` | 30 | 82-86 | 81-85 | 99 / 100 |
 
 **Neither of these two towers fits what upstream has today** (from source figures, not measured; ARCHITECTURE 6.2). Both need a
-second 8.6 KB control buffer and new downlink encoder work, with about 500 bytes of heap spare. With today's
+second 8.6 KB control buffer and new downlink encoder work, with about 500 bytes of heap spare.
+
+Both also need a third thing: a data block and a granted uplink capture in the same frame. Upstream's stager does
+not do that, for reasons of time that a second buffer does not remove (`enb_m4.c:286-290` and `:424-425`,
+`enb_stream.c:568-575`), and whether software can is unknown. **Without it** (simulated, seeds 1 to 12)
+`rewrite_1384` carries G.711 both ways at no ptime, and `rewrite_2f` only at 30 ms (R 81 to 85), using 2.97 of
+every 3 frames. So every other row above depends on that change.
+
+With today's
 builder, control regions and the PBCH alone take 7.8 to 9.6 ms of every 10 ms of core 0 on `rewrite_1384`, and
 13.2 to 15.9 ms of every 20 ms on `rewrite_2f`, before decoding, encoding and staging. No replacement has been
 shown, and the model prices none of this.
@@ -136,16 +144,16 @@ What these runs assume, all in the design's favour unless measurement says other
 On Windows 11 with MSVC (Visual Studio 2022 Build Tools), `/W4 /WX`:
 
 - `tools\hosttest.cmd`: 9 of 9 ctest entries passed. Gateway checks: api 244, checksum 12, flow 1348, input 353,
-  policy 784, queue 532, fuzz 18,664,022 over 3,000,000 inputs with a fixed seed.
+  policy 784, queue 636, fuzz 18,756,818 over 3,000,000 inputs with a fixed seed.
 - With `POCKET_CELL_ASAN=1`: 8 of 8 passed. The end-to-end test is not built in that configuration.
-- `sizeof(struct cg)` is 94,340 bytes on x64, of a 114,688-byte storage. Not measured for the ESP32-S3.
+- `sizeof(struct cg)` is 94,360 bytes on x64, of a 114,688-byte storage. Not measured for the ESP32-S3.
 
 Compile only (`-c`, no link, nothing run): the gateway sources, the C tests and the e2e shim with the flags of
 `host/CMakeLists.txt` under the cross GCC 15.2.0 that ESP-IDF installs, `xtensa-esp32s3-elf-gcc` and
 `riscv32-esp-elf-gcc` (also with `-march=rv64imafdc -mabi=lp64d`), at `-O0` and `-O2`: no errors.
 
 Not run: any linked GCC build, the CI workflow (GCC 13 on ubuntu-24.04), any ESP-IDF build, any radio, board,
-phone or pocket-dial. The gateway and most of its tests were written by the same author. One round of review by
+phone or pocket-dial. The gateway and most of its tests were written by the same author. Two rounds of review by
 other automated agents followed; there has been no independent human or security review.
 
 ## Reproducing the numbers
@@ -167,4 +175,4 @@ No radio is needed for any of these.
 2. S4: a Linux TUN adapter for the gateway, and a softphone at MTU 254 routed through it to pocket-dial.
 3. Owner decision (G1): drop voice and aim for registration, signalling and small data, or fund a tower
    scheduler rewrite whose feasibility is unknown. The modelled towers that pass do not fit today's control-region
-   builder or heap (G1 above).
+   builder, heap or frame timing (G1 above).

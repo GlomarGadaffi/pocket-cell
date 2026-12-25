@@ -75,6 +75,7 @@ Checked against the source. Where the notes disagree with this table, this table
 | So G.711 is over capacity "by about 2.5 times" | About **5 times** before acknowledgements: 250 blocks/s needed, 50 available |
 | `voice-options.md`: stop-and-wait costs blocks plus 2 frames | A k-block packet takes `2(k-1) + 3 + d` frames, d = decode delay (section 4.2) |
 | `tower-internals.md`: SIP over TCP with the MSS clamped to 214 might pass | No use for this PBX: pocket-dial is UDP only (`docs/PHONE_COMPATIBILITY.md`, "Transport"). MSS clamping is kept for other TCP |
+| `voice-options.md` as first written (since corrected there): SIP needs the tower to carry 1,500-byte packets, and the gateway cannot fix the uplink | That is one route. The other is a 254-byte link MTU in the Attach Accept with the phone fragmenting and the gateway reassembling (section 4.3, not verified on any phone) |
 | "Route, do not NAT" against a task asking for NAT | Both modes; route is the default (section 2) |
 | Upstream's host model as the reference for timing | It places a deferred uplink grant one frame earlier than the firmware does: `conn_test.c:232` grants in the first frame after the block, while `enb_m4.c:249` only notes the wish and grants at the next wake. The link model follows the firmware and keeps the other as a switch for validation |
 
@@ -220,7 +221,7 @@ sender, asked only when the link has room, be the downlink; the end-to-end test 
 Codec(name, ptime_ms, payload_bytes, ie, bpl, lookahead_ms, pbx_relayable, ie_source)
 LinkConfig(name, decode_frames, dl_block_data_bytes, ul_grant_data_bytes, dl_block_period_frames,
            rlc_mode ("am"|"um"), concatenate, grant_blocks_dl, mtu_bytes, host_model_grant,
-           dl_loss, ul_loss, ul_recovery_frames)
+           dl_loss, ul_loss, ul_recovery_frames, queue, block_with_capture)
 PRESETS: dict[str, LinkConfig]          # the names in the table below
 CODECS: list[Codec]                     # every row of section 4.1, plus G.729 40, AMR 4.75, Opus 8k
 saturate(config, direction, packet_bytes, seconds, seed) -> float kbit/s      # "dl", "ul" or "both" -> (dl, ul)
@@ -264,8 +265,8 @@ the tower's own 448-byte drop-tail queue for comparison.
 |---|---|---|
 | `tower_d0`, `tower_d1`, `tower_d2` | current code: 46 B down per 2 frames, 170 B up, AM, MTU 254 | code; d assumed; `tower_d0` is an optimistic bound (section 4.2) |
 | `tower_um` | as `tower_d1` with RLC UM: no downlink STATUS wait | hypothetical |
-| `rewrite_2f` | 215 B (1720 bit) down per 2 frames, UM, concatenation, grant each frame alongside it, d = 0, MTU 1500 | hypothetical; needs a second 8.6 KB control buffer and DL encoder work (`enb/enb_sib1.h:27` stops at 488 bits) |
-| `rewrite_1384` | 170 B down **and** 170 B up every frame, otherwise as above | hypothetical upper case; the same buffer and encoder work |
+| `rewrite_2f` | 215 B (1720 bit) down per 2 frames, UM, concatenation, grant each frame alongside it, d = 0, MTU 1500 | hypothetical; needs a second 8.6 KB control buffer, DL encoder work (`enb/enb_sib1.h:27` stops at 488 bits), and a block and a granted capture in one frame |
+| `rewrite_1384` | 170 B down **and** 170 B up every frame, otherwise as above | hypothetical upper case; needs the same three things |
 
 No one has measured what the hardware allows. The two `rewrite` presets are scenarios, not bounds, and the
 output must say so.
@@ -281,8 +282,23 @@ output must say so.
   9.6 ms of every 10 ms. `rewrite_2f` with G.711 at 20 ms needs 2 grants (202 bytes per 20 ms against 170 per
   grant), 1 block and 2 PBCH per 20 ms: 13.2 to 15.9 ms. Uplink decode, downlink encode and the stager, also on
   core 0, come on top.
+- Time in the frame: both put a data block in subframe 5 and a granted uplink capture in subframe 6 of one frame,
+  with that grant's DCI in subframe 2. Upstream does not. Staging the subframe-5 overlay takes the whole gap, and a
+  grant frame's subframe-2 burst needs the gap to stage too (`enb/m4/enb_m4.c:286-290`); "the grant's frame has no
+  room for the overlay" (`enb_m4.c:424-425`); and the stager leaves the overlay off the subframe 5 before a Msg3
+  capture, "no time" (`enb/proto_stream/enb_stream.c:568-575`). A second control buffer does not remove this.
+  Whether it is a limit of this software or of the radio's and CPU's timing is unknown.
 
-A new builder might cache the regions or build them faster. None has been written or shown.
+A new builder might cache the regions or build them faster. None has been written or shown. Nor has a stager that
+puts both in one frame.
+
+**Without a block and a capture in one frame** (`block_with_capture=False`, simulated, seeds 1 to 12, 1 % and no
+loss): `rewrite_1384` carries G.711 both ways at no ptime, and `rewrite_2f` only at 30 ms (R 81 to 85 at 1 %
+loss). The arithmetic agrees: a grant carries 170 bytes and a G.711 packet with PDCP is 202 bytes at 20 ms, so
+`rewrite_2f` needs 1 + 1.19 frames of every 2 and `rewrite_1384` 1.19 + 1.19. At 30 ms `rewrite_2f` needs
+282/215 + 282/170 = 2.97 frames of every 3. It gets there in the model only because a frame goes to the side whose
+oldest packet has waited longer; with fixed priority or strict turns one direction fails there too (seed 1,
+variants that are not in this repository).
 
 **Voice score** (ITU-T G.107 E-model, reduced; recalled, the implementer checks it and cites what was checked):
 `R = 93.2 - Id - Ie_eff`, `Id = 0.024 d + 0.11 (d - 177.3) [d > 177.3]` (Cole and Rosenbluth, 2001),

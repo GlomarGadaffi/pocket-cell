@@ -221,7 +221,8 @@ checked. One-way or push-to-talk audio was not simulated at low bit rates.
 | Downlink 51-byte blocks on 6 PRBs, subframe 5 only | Implementation. The encoder stops at 488 bits (`enb_sib1.h:27`), so much larger blocks need new code |
 | Downlink one SDU at a time, waiting for STATUS | Implementation |
 | Next downlink block built only on an uplink-capture wake | Implementation |
-| Downlink block and uplink grant cannot share a frame (one control buffer) | Implementation, bought with RAM |
+| Downlink block and uplink grant cannot share a frame: one control buffer (`enb_m4.c:249`) | Implementation, bought with RAM |
+| The same: no time to stage the block in a grant's frame (`enb_m4.c:286-290` and `:424-425`, `enb_stream.c:568-575`) | Implementation or radio and CPU timing: unknown. RAM alone does not remove it |
 | One uplink grant per frame, 8 PRBs, QPSK, TBS 1384 | Implementation; the decoder's size is set by 8 KB buffers |
 | Subframes 3, 4, 7, 8 unused | Implementation; how many could be used has not been measured |
 | RLC AM on the data bearer (retransmits instead of dropping; no UM bearer for voice) | Implementation |

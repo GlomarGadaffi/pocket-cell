@@ -58,6 +58,7 @@ typedef struct {
     uint32_t source;
     uint32_t destination;
     uint32_t start_ms;
+    uint32_t last_ms;     /* when data was last stored */
     uint16_t identification;
     uint16_t total;       /* IP payload length, 0 until the final fragment arrives */
     uint16_t received;    /* payload bytes held */
