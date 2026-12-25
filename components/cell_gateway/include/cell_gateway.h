@@ -6,7 +6,8 @@
  * Ethernet, no ARP, no clock of its own, no heap. The adapter that owns each interface does the link layer and
  * hands whole IPv4 packets (the first byte is the version and header length) to this module.
  *
- * Status: interface only. Nothing behind it is written yet.
+ * Status: implemented in ../src and tested on a PC. It has never been run on an ESP32-S3, against a radio, a phone, a
+ * PBX or an operating system's network stack.
  *
  * Units and byte order
  *   - Lengths are bytes. Times are milliseconds of a caller-supplied monotonic clock, uint32_t, which may wrap;
@@ -181,7 +182,8 @@ cg_status_t cg_config_default(cg_config_t *config);
  * CG_ERR_CONFIG: a range above is broken; gw_lan_ip is 0; phone_ip, gw_phone_ip and gw_lan_ip are not three
  * different unicast addresses; a count exceeds its array; a rule has an unknown protocol, a prefix over 32,
  * port_first > port_last, or ports on ICMP; a DNS name is empty, unterminated, or has an empty label or a label
- * over 63 bytes; a port range is reversed or starts at 0. */
+ * over 63 bytes; a port range is reversed or starts at 0; the mode is unknown; two forwards of one protocol overlap
+ * on either side. */
 cg_status_t cg_init(cg_storage_t *storage, const cg_config_t *config, cg_t **out_gw);
 
 /* Process one IPv4 packet that arrived from `side`. *out_verdict is set whenever the result is CG_OK.
@@ -193,13 +195,17 @@ cg_status_t cg_init(cg_storage_t *storage, const cg_config_t *config, cg_t **out
  *  2. Header checksum.
  *  3. Addresses. Neither may be 0.0.0.0/8, 127/8 or >= 224.0.0.0. From the phone, the source must be phone_ip.
  *     From the LAN, the source must not be phone_ip, gw_phone_ip or gw_lan_ip; in route mode the destination
- *     must be phone_ip or gw_lan_ip, in NAT mode gw_lan_ip.
- *  4. Fragments. A non-final fragment's payload is a non-zero multiple of 8 (MALFORMED). Fragments are matched by
- *     source, destination, protocol and identification, per input side. An exact duplicate is ignored
- *     (FRAGMENT_HELD). A partial overlap, a second final fragment with a different end, or data past the end
- *     discards the datagram (DROP_FRAGMENT). Over CG_MAX_DATAGRAM: TOO_BIG, datagram discarded. No free slot:
- *     TABLE_FULL. A slot older than reassembly_timeout_ms is free. No ICMP is generated for a timeout. Once
- *     complete, the whole datagram continues at step 5 and the verdict of this call is the datagram's.
+ *     must be phone_ip or gw_lan_ip, in NAT mode gw_lan_ip. From the phone, the destination must not be phone_ip or
+ *     gw_lan_ip: the latter could reach services of the adapter's host behind the policy.
+ *  4. Fragments. From the LAN, a fragment whose source and protocol no rule covers (ports aside) is dropped (POLICY)
+ *     before it can take a slot; this includes a fragmented ICMP error from a router that has no ICMP rule. A
+ *     non-final fragment's payload is a non-zero multiple of 8, and a final one is not empty (MALFORMED). Fragments
+ *     are matched by source, destination, protocol and identification, per input side. An exact duplicate is
+ *     ignored (FRAGMENT_HELD). A partial overlap, the same range with different bytes, a second final fragment with
+ *     a different end, or data past the end discards the datagram (DROP_FRAGMENT). Over CG_MAX_DATAGRAM: TOO_BIG,
+ *     datagram discarded. No free slot: TABLE_FULL. A slot older than reassembly_timeout_ms is free. No ICMP is
+ *     generated for a timeout. Once complete, the whole datagram continues at step 5 and the verdict of this call is
+ *     the datagram's. A permitted LAN host, or one spoofing its address, can still fill the slots.
  *  5. Transport. ICMP: at least 8 bytes, checksum right. UDP: length field equal to the IP payload, checksum
  *     right unless 0. TCP: data offset 5 or more and within the segment, checksum right, options well formed.
  *     Any other protocol: UNSUPPORTED.
@@ -217,19 +223,24 @@ cg_status_t cg_init(cg_storage_t *storage, const cg_config_t *config, cg_t **out
  *     ICMP 3/3 from gw_phone_ip quoting the IP header and 8 bytes, anything else is silent. A denied packet from
  *     the LAN is always silent.
  *  8. TTL. A packet to be forwarded with TTL <= 1: DROP_TTL, with ICMP 11/0 to the sender.
- *  9. Flow and NAT. A new flow takes a free or expired entry; a live entry is never evicted (TABLE_FULL). In NAT
- *     mode the mapping keeps the phone's port or echo id when it is free toward that peer and not inside a
- *     forward, else takes one from nat_port_first..nat_port_last. ICMP errors are translated in both the outer
- *     and the quoted headers. Forwarded TCP and UDP refresh the flow in both directions. A TCP flow is
- *     established once a SYN, a SYN-ACK and an ACK have passed, and transitory before that and after a FIN from
- *     each side or a RST. An expired flow never matches, whether or not cg_tick has run.
+ *  9. Flow and NAT. A new flow takes a free or expired entry; a live entry is never evicted (TABLE_FULL). The entry
+ *     is made or refreshed only when the packet is queued, so a TOO_BIG or QUEUE_FULL drop leaves the table as it
+ *     was. In NAT mode a flow the phone starts from a port that a forward delivers to leaves from that forward's
+ *     lan_port, so a forward works both ways. Otherwise it keeps the phone's port or echo id when that is free
+ *     toward that peer and is not a forward's lan_port. Otherwise, or when the wanted port is taken, it takes one
+ *     from nat_port_first..nat_port_last. ICMP errors are translated in both the outer and the quoted headers.
+ *     Forwarded TCP and UDP refresh the flow in both directions; echo replies do not refresh an echo flow. A TCP
+ *     flow is established once a SYN, a SYN-ACK and an ACK have passed, and transitory before that and after a FIN
+ *     from each side or a RST. A flow or slot whose age equals its timeout is still alive; 1 ms older it is
+ *     expired, and an expired flow never matches, whether or not cg_tick has run.
  * 10. Rewrite. TTL minus 1; NAT addresses and ports; in a TCP SYN an MSS option larger than
  *     min(phone_mtu, lan_mtu) - 40 is lowered to it. All checksums are updated; a UDP checksum of 0 stays 0 and
  *     a UDP checksum that computes to 0 is written 0xffff.
  * 11. MTU. DF set and the packet larger than the output MTU: DROP_TOO_BIG with ICMP 3/4 carrying that MTU
  *     (RFC 1191). Without DF it is fragmented at output time.
- * 12. Queue. Voice: when full the oldest is dropped and this one queued (FORWARDED). SIP and other: when full
- *     this one is dropped (QUEUE_FULL). Voice datagrams over CG_VOICE_MAX_BYTES count as other.
+ * 12. Queue. The class comes from the phone's and the peer's port, which NAT does not change. Voice: when full the
+ *     oldest is dropped and this one queued (FORWARDED). SIP and other: when full this one is dropped (QUEUE_FULL).
+ *     Voice datagrams over CG_VOICE_MAX_BYTES count as other.
  *
  * ICMP errors are never generated about an ICMP error, about a fragment other than a whole reassembled datagram,
  * or beyond errors_per_second (RFC 1122 3.2.2). The error bucket holds at most errors_per_second tokens and refills
@@ -252,7 +263,10 @@ cg_status_t cg_input(cg_t *gw, cg_side_t side, const uint8_t *packet, size_t len
  * ((mtu - 20) / 8) * 8 payload bytes, all keep the identification. A datagram of a higher class may be returned
  * between two fragments of a lower one; within a class one datagram finishes before the next starts.
  *
- * A voice datagram with now_ms - (time of its cg_input) > voice_max_age_ms is discarded and counted, not sent.
+ * A voice datagram with now_ms - (time of its cg_input) > voice_max_age_ms is discarded and counted, not sent. This
+ * includes one already partly sent: its remaining fragments never follow.
+ *
+ * The order is strict. While voice arrives faster than the caller takes it, SIP and other datagrams are not sent.
  *
  * The caller should call this only when the link can take a packet, so that packets wait here, in priority order,
  * and not in the link's own queue. */
