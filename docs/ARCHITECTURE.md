@@ -8,6 +8,8 @@ an emergency number is not an emergency service.
 
 **Nothing transmits until gate G0 passes.** This repository holds no radio code.
 
+Outcome of the work planned here: [`RESULTS.md`](RESULTS.md).
+
 Labels: **code** = read from source. **calc** = arithmetic on those. **upstream model** = upstream's host
 simulation, as run for `docs/research/tower-internals.md` with a harness that is not in this repository.
 **assumed** = not verified. Nothing in this document was measured on a radio, a board or a phone.
@@ -25,9 +27,9 @@ So the goal is split:
 
 | Part | What | State |
 |---|---|---|
-| A | `cell_gateway`: portable IPv4 gateway, host tested | interface frozen, not written |
-| B | `link_model`: model of the radio link and a voice score | contract in section 6.2, not written |
-| C | Voice decision (gate G1) on the output of B | open |
+| A | `cell_gateway`: portable IPv4 gateway, host tested | written, tested with MSVC; connected to nothing |
+| B | `link_model`: model of the radio link and a voice score | written, checked against upstream's model |
+| C | Voice decision (gate G1) on the output of B | current tower fails (simulated); owner's decision open |
 | D | Tower changes, gateway device, on-air test | not started; gated |
 
 SIP signalling and small data may work with much smaller tower changes than voice needs (section 4.3). That is
@@ -97,11 +99,12 @@ IPv4 + UDP + RTP is 40 bytes. PDCP adds 2. k = downlink blocks of 46 bytes.
 Downlink, one direction, no loss. One packet at a time; blocks every 2 frames; the last block polls; the phone's
 STATUS needs a grant in the next wake and d frames of decoding.
 
-`cycle = 2(k-1) + 3 + d` frames of 10 ms.
+`cycle = 2(k-1) + 3 + d` frames of 10 ms, plus one when that is a multiple of 4: a grant that would fall on the
+last grant's HARQ process moves one frame later (`core/tower_conn.h:92`).
 
 | k | 2 | 3 | 5 | 6 (254 B) |
 |---|--:|--:|--:|--:|
-| packets/s at d = 0 / 1 / 2 | 20 / 16.7 / 14.3 | 14.3 / 12.5 / 11.1 | 9.1 / 8.3 / 7.7 | 7.7 / 7.1 / 6.7 |
+| packets/s at d = 0 / 1 / 2 | 20 / 16.7 / 14.3 | 14.3 / 11.1 / 11.1 | 9.1 / 7.7 / 7.7 | 7.7 / 7.1 / 6.7 |
 
 At d = 2 and 254 bytes this is 13.5 kbit/s, the same as the upstream model's figure. No row of the table in 4.1
 reaches its needed packet rate: **no codec in that table keeps up at ptime 60 ms or less, even one way**, before
@@ -204,7 +207,8 @@ up `sim/test_*.py`). No code shared with upstream or the gateway. Deterministic:
 **Units.** Time in integer microseconds or milliseconds from 0, documented per field; sizes in bytes; rates in
 kbit/s (1000 bit/s) of **IP packet** bytes; losses as fractions 0..1.
 
-**Interface** (frozen names; dataclasses, more fields allowed with defaults):
+**Interface** (frozen names; dataclasses, more fields allowed with defaults). `Link(config).dl_source` lets a real
+sender, asked only when the link has room, be the downlink; the end-to-end test uses it for the gateway.
 
 ```
 Codec(name, ptime_ms, payload_bytes, ie, bpl, lookahead_ms, pbx_relayable, ie_source)
@@ -231,7 +235,7 @@ Stream(offered, delivered, lost_fraction, late_fraction, delay_ms_mean, delay_ms
    capture wake, so the next block is decided no earlier than n+2.
 3. A grant decided at a wake in frame n is for frame n+1: DCI in subframe 2, data in subframe 6. One grant
    outstanding; none while a block is ahead (it waits for the next free wake); no new block while a grant is
-   outstanding. Two successive grants four frames apart (same value mod 4) move the second one frame later.
+   outstanding. A grant whose frame has the same value mod 4 as the last grant's moves one frame later.
 4. At a scheduling-request wake the grant has priority. At a decode wake the downlink block goes first and the
    grant waits.
 5. A STATUS owed to the phone goes before data and never shares a block.
@@ -285,6 +289,8 @@ formula: report it with the G.711 numbers for transport and no score. Jitter is 
   both 11.1 / 43.8 (d = 1) and 6.7 / 26.6 (d = 2), within 15 %; ping 84 B 80 ms, 254 B 180 ms (d = 1) and
   190 ms (d = 2), within 20 ms. With the firmware rules, against section 4.2: the cycle formula exactly on a
   lossless one-way run. A disagreement is reported, not tuned away.
+- **End to end** (`host/e2e`): a simulated phone and a SIP echo stub exchange DNS, SIP and RTP through the real
+  gateway, with the link model's timing. Expected values come from section 4.2 and from what the two ends sent.
 - **What host tests cannot show:** phone behaviour, decode time, free heap, radio loss. Those belong to S3, S7
   and S8.
 
@@ -309,5 +315,4 @@ formula: report it with the G.711 numbers for transport and no score. Jitter is 
 2. Which device runs the gateway.
 3. Whether voice is worth a scheduler rewrite (G1), or whether registration, signalling and data are enough.
 4. The lab (G0).
-
-The README does not yet carry the emergency-call warning or the spectrum warning; it needs both.
+5. Whether SIP should rank above voice in `cg_output` (RESULTS, finding 1).
