@@ -1,0 +1,33 @@
+# Host tests and Python tests. There is no firmware in this repository and this workflow builds none. The tests do
+# not read the NoModem submodule, so it is not checked out.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: host tests (gcc)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S host -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=gcc
+      - run: cmake --build build -j 2
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+
+  host-sanitizers:
+    name: host tests (gcc, AddressSanitizer and UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      POCKET_CELL_ASAN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S host -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=gcc
+      - run: cmake --build build -j 2
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
