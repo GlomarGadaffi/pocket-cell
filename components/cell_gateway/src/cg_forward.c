@@ -241,6 +241,7 @@ static void rewrite_quote(const cg_t *gw, uint8_t *out, const cg_packet_t *k, co
 static cg_verdict_t forward_icmp_error(cg_t *gw, const cg_packet_t *k, uint32_t now_ms)
 {
     cg_flow_t key;
+    cg_packet_t cut = *k; /* what leaves: the error, at most CG_ICMP_ERROR_MAX bytes of it */
     const cg_flow_t *flow;
     cg_side_t out_side = cg_other_side(k->side);
     cg_verdict_t verdict = CG_V_DROP_POLICY;
@@ -257,22 +258,32 @@ static cg_verdict_t forward_icmp_error(cg_t *gw, const cg_packet_t *k, uint32_t 
     if (k->ttl <= 1u) {
         return CG_V_DROP_TTL; /* never an error about an error */
     }
-    if (!may_queue(gw, k, CG_CLASS_OTHER, false, now_ms, &verdict)) {
+    if (cut.total > CG_ICMP_ERROR_MAX) {
+        cut.total = (uint16_t)CG_ICMP_ERROR_MAX;
+    }
+    if (!may_queue(gw, &cut, CG_CLASS_OTHER, false, now_ms, &verdict)) {
         return verdict;
     }
     out = cg_queue_reserve(gw, out_side, CG_CLASS_OTHER);
     if (out == NULL) {
         return CG_V_DROP_QUEUE_FULL;
     }
-    memcpy(out, k->data, k->total);
+    memcpy(out, k->data, cut.total);
+    if (cut.total != k->total) {
+        uint16_t checksum = cg_get16(out + 10);
+        patch16(out, 2u, cut.total, &checksum);
+        cg_put16(out + 10, checksum);
+    }
     decrement_ttl(out);
     if (gw->config.mode == CG_MODE_NAT) {
-        uint8_t *icmp = out + CG_IP_HEADER;
-        rewrite_quote(gw, out, k, flow);
-        cg_put16(icmp + 2, 0u);
-        cg_put16(icmp + 2, cg_checksum(icmp, (size_t)k->total - CG_IP_HEADER));
+        rewrite_quote(gw, out, &cut, flow);
     }
-    cg_queue_commit(gw, out_side, CG_CLASS_OTHER, k->total, now_ms);
+    if (gw->config.mode == CG_MODE_NAT || cut.total != k->total) {
+        uint8_t *icmp = out + CG_IP_HEADER;
+        cg_put16(icmp + 2, 0u);
+        cg_put16(icmp + 2, cg_checksum(icmp, (size_t)cut.total - CG_IP_HEADER));
+    }
+    cg_queue_commit(gw, out_side, CG_CLASS_OTHER, cut.total, now_ms);
     return CG_V_FORWARDED;
 }
 
@@ -349,7 +360,7 @@ cg_verdict_t cg_forward_packet(cg_t *gw, const cg_packet_t *k, uint32_t now_ms)
         return CG_V_DROP_TTL;
     }
     if (fresh) {
-        entry = cg_flow_free_entry(gw);
+        entry = cg_flow_free_entry(gw, k->side);
         if (entry == NULL) {
             return CG_V_DROP_TABLE_FULL;
         }

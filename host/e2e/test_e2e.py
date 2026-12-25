@@ -107,6 +107,18 @@ class WholeCall(unittest.TestCase):
         self.assertGreater(len(call.phone.rtp_back), 0)
         self.assertLessEqual(len(call.phone.rtp_back), 77 + 8)
 
+    def test_the_phones_own_traffic_slows_the_signalling(self):
+        quiet = e2e.place_call(LIBRARY, "tower_d2", seconds=0)
+        busy = e2e.place_call(LIBRARY, "tower_d2", seconds=0, burst=True)
+        self.assertTrue(busy.phone.done, "the call still completes")
+        # 71 SYNs from the phone to a host no rule names. By cell_gateway.h each is refused with a RST, or dropped
+        # when the error cap or the 4-deep queue toward the phone has no room for one.
+        verdicts = [v for side, v in busy.gateway.verdicts if side == e2e.SIDE_PHONE]
+        self.assertEqual(verdicts.count(e2e.REFUSED) + verdicts.count(e2e.DROP_POLICY), 71)
+        self.assertGreater(verdicts.count(e2e.REFUSED), 0, "the RSTs share the narrow downlink")
+        for method in ("REGISTER", "INVITE"):
+            self.assertGreater(busy.phone.transactions[method].ms, 1.5 * quiet.phone.transactions[method].ms, method)
+
 
 class VoiceBeforeSip(unittest.TestCase):
     """cg_output's order is strict: while voice arrives faster than the link takes it, a SIP datagram waits."""

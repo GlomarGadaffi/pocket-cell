@@ -16,8 +16,10 @@ The schedule that follows upstream (paths relative to third_party/NoModem/compon
 
 Simplifications, all in the model's favour unless said otherwise: a transport block is lost or received whole (no
 HARQ); DCIs, scheduling requests and the tower's own STATUS are never lost; decode takes a whole number of frames;
-the link never gives up; the gateway, the tunnel to the tower and the LAN take no time of their own (the voice score
-adds 5 ms for them); the tower receiver's room for only one block ahead of a lost one is not modelled.
+building a control region or the PBCH takes no time; the link never gives up; the gateway, the tunnel to the tower and
+the LAN take no time of their own (the voice score adds 5 ms for them); the tower receiver's room for only one block
+ahead of a lost one is not modelled; the phone sends nothing but what the caller gives it (upstream recorded a phone
+sending 71 packets in 5 s, core/host/conn_test.c:564).
 
 Time is in integer microseconds from 0 unless a name says otherwise, sizes are bytes, rates are kbit/s of IP packets.
 
@@ -149,7 +151,8 @@ class Stream:
     r_factor: object
     mos: object
     mouth_to_ear_ms: object = None  # the d of the score
-    one_way_ms_p95: object = None   # ptime + lookahead + delay_ms_p95 + gateway and LAN: what gate G1 limits
+    one_way_ms_p95: object = None   # as mouth_to_ear_ms, with delay_ms_p95 where that is later than the playout
+                                    # point: what gate G1 limits
     burst_ratio: float = 1.0
 
 
@@ -763,7 +766,7 @@ def stream_stats(packets, codec, jitter_buffer_ms):
         r_factor=r,
         mos=mos,
         mouth_to_ear_ms=mouth_to_ear,
-        one_way_ms_p95=None if p95 is None else fixed + p95,
+        one_way_ms_p95=None if p95 is None else fixed + max(p95, playout),
         burst_ratio=ratio,
     )
 
@@ -832,6 +835,16 @@ def build_report(seed, seconds, block_loss):
         "Model only: nothing was measured on a radio, a board or a phone.",
         "tower_um, rewrite_2f and rewrite_1384 are hypothetical scenarios, not bounds: what the hardware allows has "
         "not been measured, and nobody has shown that these can be built.",
+        "rewrite_2f and rewrite_1384, the presets that pass, do not fit today's tower. Both need a second 8.6 KB "
+        "control buffer and new downlink encoder work (enb_sib1.h:27 stops at 488 bits), with about 500 bytes of heap "
+        "to spare (enb_m4.c:700). With today's builder one control region, a grant's or a block's, takes 2.4 to "
+        "3.3 ms of core 0 (enb_stream.h:65) and the PBCH about 3 ms a frame (enb_stream.c:786): about 7.8 to 9.6 ms "
+        "of each 10 ms for rewrite_1384, and 13.2 to 15.9 ms of each 20 ms for rewrite_2f with G.711 at 20 ms, before "
+        "decoding, encoding and staging (from source figures, not measured). No replacement has been shown.",
+        "tower_d0 is an optimistic bound: d counts only decoding, and the firmware must also build the grant's "
+        "control region (2.4 to 3.3 ms, enb_stream.h:65) within the same frame, which leaves about 0.4 to 1.3 ms to "
+        "receive and decode the uplink block. d = 0 is probably not reachable (not measured).",
+        "The phone sends nothing but the call: no background traffic.",
         "tower_d0, d1, d2 follow upstream's code; the decode delay on the chip (0, 1 or 2 frames) is not recorded.",
         f"Each transport block is lost with probability {block_loss}, independently, in both directions.",
         "pocket-dial relays only G.711 and G.722; the other codecs cannot be used with it as it is. G.722 is "
@@ -859,7 +872,7 @@ def format_report(report):
         lines.append(f"{label:<15}" + "".join(f"{f'{c[keys[0]]:.1f}/{c[keys[1]]:.1f}':>14}" for c in cells))
     tables = (
         ("Voice score R (70 is gate G1's floor)", lambda s: _number(s["r_factor"])),
-        ("One-way delay, 95th percentile, ms (G1: 400 at most; of delivered packets only)",
+        ("One-way delay with the 40 ms jitter buffer, 95th percentile, ms (G1: 400 at most; delivered packets only)",
          lambda s: _number(s["one_way_ms_p95"])),
         ("Packets lost or too late for the 40 ms jitter buffer, %",
          lambda s: _number(100 * (s["lost_fraction"] + s["late_fraction"]))),

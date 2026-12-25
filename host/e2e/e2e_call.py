@@ -12,7 +12,11 @@ Assumed: 5 ms from the stub to the gateway (ARCHITECTURE 6.2), no delay the othe
 templates below (no real app was captured; real ones are likely larger), a phone that fragments its own datagrams to
 the link MTU, and SIP retransmission timers T1 = 500 ms and T2 = 4 s (RFC 3261 17.1).
 
-    py -3 -B host/e2e/e2e_call.py <path to the cg_e2e_shim library> [--seconds N] [--seed N] [--loss F]
+The phone sends only this call's traffic, unless --burst adds a burst of its own: 71 TCP SYNs of 105 bytes over 5 s to
+a host no rule names, from the moment it starts. Upstream recorded a phone sending 71 packets, 23.5 kB, in 5 s
+(third_party/NoModem/components/tower/core/host/conn_test.c:564); the burst here is lighter in bytes.
+
+    py -3 -B host/e2e/e2e_call.py <path to the cg_e2e_shim library> [--seconds N] [--seed N] [--loss F] [--burst]
 """
 import argparse
 import ctypes
@@ -37,11 +41,14 @@ def dotted(value):
 PHONE_IP, GW_PHONE_IP = address(10, 45, 0, 2), address(10, 45, 0, 1)
 GW_LAN_IP, PBX_IP = address(192, 168, 1, 2), address(192, 168, 1, 10)
 SIDE_PHONE, SIDE_LAN = 0, 1
-FORWARDED, LOCAL_REPLY, FRAGMENT_HELD = 0, 1, 3        # cg_verdict_t, cell_gateway.h
+FORWARDED, LOCAL_REPLY, REFUSED, FRAGMENT_HELD = 0, 1, 2, 3     # cg_verdict_t, cell_gateway.h
+DROP_POLICY = 9
 SIP_PORT, PHONE_RTP, PBX_RTP, DNS_PORT, PHONE_DNS_PORT = 5060, 4000, 10000, 53, 40000
 LAN_US = 5_000
 PTIME_US = 20_000
 T1_US, T2_US, GIVE_UP_US = 500_000, 4_000_000, 32_000_000
+BURST_PACKETS, BURST_BYTES, BURST_US = 71, 105, 5_000_000
+INTERNET_IP = address(8, 8, 8, 8)     # an address no rule names
 
 
 # ------------------------------------------------------------------------------------------------- packets
@@ -75,6 +82,17 @@ def udp_packet(src, dst, sport, dport, data, ident):
     pseudo = src.to_bytes(4, "big") + dst.to_bytes(4, "big") + b"\0\x11" + length.to_bytes(2, "big")
     total = checksum(pseudo + segment + b"\0\0" + data) or 0xffff
     return ip_header(src, dst, ident, length) + segment + total.to_bytes(2, "big") + data
+
+
+def tcp_syn(src, dst, sport, ident, total):
+    """A SYN of `total` bytes of IP (RFC 9293 3.1), the part past the header being data."""
+    segment = bytearray(total - 20)
+    segment[0:2], segment[2:4] = sport.to_bytes(2, "big"), (443).to_bytes(2, "big")
+    segment[12], segment[13] = 0x50, 0x02
+    segment[14:16] = (4096).to_bytes(2, "big")
+    pseudo = src.to_bytes(4, "big") + dst.to_bytes(4, "big") + b"\0\x06" + len(segment).to_bytes(2, "big")
+    segment[16:18] = checksum(pseudo + bytes(segment)).to_bytes(2, "big")
+    return ip_header(src, dst, ident, len(segment), protocol=6) + bytes(segment)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -310,7 +328,7 @@ class Phone:
 
     def receive(self, packet, now):
         whole = self._reassembler.add(packet)
-        if whole is None:
+        if whole is None or whole[9] == 6:     # 6: the gateway's RST to a SYN of the burst
             return
         udp = parse_udp(whole)
         self.received.append((now, udp))
@@ -472,10 +490,14 @@ class Call:
 
 # ------------------------------------------------------------------------------------------------- a whole call
 
-def place_call(library, preset, seconds=10, seed=1, loss=0.0):
+def place_call(library, preset, seconds=10, seed=1, loss=0.0, burst=False):
     """DNS, registration, a call with `seconds` of speech in each direction, hang-up. Returns the Call afterwards."""
     call = Call(library, preset, seed, loss, seconds * 1_000_000)
     call.timer(100_000, call.phone.start)
+    if burst:
+        for i in range(BURST_PACKETS):
+            call.to_tower(tcp_syn(PHONE_IP, INTERNET_IP, 41000 + i, call.ident(), BURST_BYTES),
+                          100_000 + i * BURST_US // BURST_PACKETS)
     limit = (seconds + 120) * 1_000_000
     call.run(limit, lambda: call.phone.done)
     call.run(call.link.now_frame * lm.FRAME_US + 1_000_000)     # what is still under way
@@ -509,11 +531,12 @@ def main(argv=None):
     parser.add_argument("--seconds", type=int, default=10, help="length of the speech")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--loss", type=float, default=0.0, help="fraction of transport blocks lost, both directions")
+    parser.add_argument("--burst", action="store_true", help="add the phone's own burst of refused traffic")
     args = parser.parse_args(argv)
     print(f"SIMULATED. {args.seconds} s of G.711 at 20 ms each way, block loss {100 * args.loss:g} %, "
-          f"seed {args.seed}. Times in ms.")
+          f"seed {args.seed}{', with the phone burst' if args.burst else ''}. Times in ms.")
     for preset in ("tower_d0", "tower_d1", "tower_d2", "rewrite_2f"):
-        s = summary(place_call(args.library, preset, args.seconds, args.seed, args.loss))
+        s = summary(place_call(args.library, preset, args.seconds, args.seed, args.loss, args.burst))
         print(f"\n{preset}: call {'completed' if s['completed'] else 'DID NOT COMPLETE'}")
         for name, (size, ms, sent) in s["transactions"].items():
             shown = "no answer" if ms is None else f"{ms:.0f}"

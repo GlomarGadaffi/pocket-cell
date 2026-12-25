@@ -166,7 +166,81 @@ static void table_limit(void)
     }
 }
 
+/* A LAN host, permitted or spoofing a permitted address, gets at most 24 of the 32 entries: 8 stay for flows the
+ * phone starts. */
+static void lan_flows_leave_room(void)
+{
+    cg_config_t c;
+    unsigned i;
+    tk_config(&c);
+    tk_start(&c);
+    for (i = 0; i < CG_MAX_FLOWS; i++) {
+        CHECK_EQ(go(CG_SIDE_LAN, tk_udp(p, TK_PBX, TK_PHONE, 10000, (uint16_t)(20000u + i), 4), 0),
+                 (i < 24u) ? CG_V_FORWARDED : CG_V_DROP_TABLE_FULL);
+    }
+    /* the phone's SIP to the PBX still gets through, and seven more flows of its own */
+    CHECK_EQ(go(CG_SIDE_PHONE, tk_udp(p, TK_PHONE, TK_PBX, 5060, 5060, 4), 1), CG_V_FORWARDED);
+    for (i = 0; i < 7u; i++) {
+        CHECK_EQ(go(CG_SIDE_PHONE, tk_udp(p, TK_PHONE, TK_PBX, (uint16_t)(3000u + i), 5060, 4), 1),
+                 CG_V_FORWARDED);
+    }
+    CHECK_EQ(go(CG_SIDE_PHONE, tk_udp(p, TK_PHONE, TK_PBX, 3100, 5060, 4), 1), CG_V_DROP_TABLE_FULL);
+    /* a live flow from the LAN keeps working */
+    CHECK_EQ(go(CG_SIDE_LAN, tk_udp(p, TK_PBX, TK_PHONE, 10000, 20000, 4), 2), CG_V_FORWARDED);
+    /* flows 1..23 from the LAN, made at 0, have expired at 300001: there is room for a new one */
+    CHECK_EQ(go(CG_SIDE_LAN, tk_udp(p, TK_PBX, TK_PHONE, 10000, 21000, 4), 300001u), CG_V_FORWARDED);
+}
+
 /* ------------------------------------------------------------------------------------------- ICMP errors */
+
+static uint8_t big[3100];
+static uint8_t big_quote[3000];
+
+/* An ICMP error of `total` bytes quoting `quoted`, the rest of it filler. */
+static size_t long_error(uint32_t from, uint32_t to, const uint8_t *quoted, size_t quoted_bytes, size_t total)
+{
+    tk_fill(big_quote, sizeof big_quote);
+    memcpy(big_quote, quoted, quoted_bytes);
+    return tk_icmp(big, from, to, 3, 3, 0, big_quote, total - 28u);
+}
+
+/* A forwarded ICMP error is at most 576 bytes (RFC 1812 4.3.2.3): no rule names its sender, so it must not be a way
+ * to put kilobytes on the radio link. */
+static void icmp_errors_are_cut(void)
+{
+    static const size_t lengths[] = {575u, 576u, 577u, 3028u};
+    uint8_t q[64];
+    cg_config_t c;
+    size_t i;
+    size_t n;
+    size_t want;
+    one_way_config(&c);
+    c.phone_mtu = 1500;
+    tk_start(&c);
+    CHECK_EQ(UDP_OUT(0), CG_V_FORWARDED);
+    (void)tk_udp(q, TK_PHONE, TK_PBX, 4000, 5060, 4);
+    for (i = 0; i < 4u; i++) {
+        n = long_error(TK_ROGUE, TK_PHONE, q, 32, lengths[i]);
+        want = (n > 576u) ? 576u : n;
+        CHECK_EQ(tk_in(CG_SIDE_LAN, big, n, 0), CG_V_FORWARDED);
+        CHECK_EQ(tk_take(CG_SIDE_PHONE, 0), want);
+        CHECK(tk_good(tk_out, want));
+        CHECK_EQ(tk_out[8], 63);
+        CHECK(memcmp(tk_out + 28, big + 28, want - 28u) == 0);
+        CHECK_EQ(tk_take(CG_SIDE_PHONE, 0), 0);
+    }
+
+    /* DF: what has to fit the MTU is the cut error */
+    c.phone_mtu = 600;
+    tk_start(&c);
+    CHECK_EQ(UDP_OUT(0), CG_V_FORWARDED);
+    n = long_error(TK_ROUTER, TK_PHONE, q, 32, 1000);
+    tk_w16(big + 6, 0x4000);
+    tk_fix_ip(big);
+    CHECK_EQ(tk_in(CG_SIDE_LAN, big, n, 0), CG_V_FORWARDED);
+    CHECK_EQ(tk_take(CG_SIDE_PHONE, 0), 576);
+    CHECK(tk_good(tk_out, 576));
+}
 
 static void icmp_errors_route(void)
 {
@@ -405,6 +479,18 @@ static void nat_echo_and_errors(void)
     CHECK_EQ(tk_take(CG_SIDE_LAN, 0), n);
     CHECK_EQ(tk_r16(tk_out + 50), 15000);
     CHECK(tk_good(tk_out + 28, 34));
+    /* a long one is cut to 576 bytes and still translated */
+    (void)tk_udp(q, TK_GWL, TK_PBX, 15000, 5060, 6);
+    c.phone_mtu = 1500;
+    tk_start(&c);
+    CHECK_EQ(nat_out_udp(TK_PBX, 4000, 5060), 15000);
+    n = long_error(TK_ROUTER, TK_GWL, q, 34, 1000);
+    CHECK_EQ(tk_in(CG_SIDE_LAN, big, n, 0), CG_V_FORWARDED);
+    CHECK_EQ(tk_take(CG_SIDE_PHONE, 0), 576);
+    CHECK(tk_good(tk_out, 576));
+    CHECK_EQ(tk_r32(tk_out + 16), TK_PHONE);
+    CHECK_EQ(tk_r16(tk_out + 48), 4000);
+    CHECK(tk_good(tk_out + 28, 34));
 }
 
 /* A UDP checksum that computes to 0 after translation is sent as 0xffff (RFC 768). */
@@ -471,7 +557,9 @@ int main(void)
     tcp_states();
     icmp_expiry_and_direction();
     table_limit();
+    lan_flows_leave_room();
     icmp_errors_route();
+    icmp_errors_are_cut();
     nat_ports();
     nat_forwards();
     nat_pool();

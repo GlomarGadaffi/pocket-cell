@@ -23,7 +23,7 @@ was tested on a Windows PC with MSVC. No firmware was compiled, and this reposit
 |---|---|---|
 | G0 | May anything transmit? | **No-go.** None of the items in `research/spectrum-safety.md` section 8 is confirmed |
 | G1 | Is voice worth building? | **No-go on the current tower** (simulated). Not passed for any hypothetical tower either |
-| G2 | Does the gateway pass its tests? | **Go** with MSVC, with and without AddressSanitizer. GCC has not been run: CI will be its first build |
+| G2 | Does the gateway pass its tests? | **Go** with MSVC, with and without AddressSanitizer. No GCC build has been linked or run (compile only, below): CI will be the first |
 | G3 | Do a REGISTER and a call set up through the gateway at MTU 254? | **Not run.** It needs stage S4: a real softphone and pocket-dial. The simulation below says it is plausible |
 | G4 | Does the tower's radio still start with a hook and tunnel added? | **Not run.** Not built |
 
@@ -40,6 +40,9 @@ frames, which is not recorded for the chip. G.711 at 20 ms needs 80 each way.
 | One direction at a time | 15.6 / 133.9 | 14.5 / 66.9 | 13.5 / 44.6 |
 | Both directions busy | 11.3 / 44.4 | 6.8 / 26.7 | 6.8 / 26.7 |
 
+The d = 0 column is an optimistic bound that is probably not reachable: the firmware also has to build the grant's
+control region, 2.4 to 3.3 ms, within the same frame (ARCHITECTURE 4.2).
+
 G.711, 1 % block loss, 60 s calls, range over seeds 1 to 12. R must reach 70.
 
 | Tower | ptime ms | R down | R up | Never arrived, % down/up | Lost or late, % down/up |
@@ -54,15 +57,21 @@ says nothing: the model refuses an uplink packet over the MTU where a phone woul
 
 The only rows that meet G1's numbers belong to towers that do not exist:
 
-| Hypothetical tower (ARCHITECTURE 6.2) | ptime ms | R down | R up | p95 one-way delay ms, down/up |
+| Hypothetical tower (ARCHITECTURE 6.2) | ptime ms | R down | R up | p95 one-way delay ms with the 40 ms jitter buffer, down/up |
 |---|--:|--:|--:|--:|
-| `rewrite_2f`: 215 B down every 2 frames, no downlink ACK wait | 20 | 87-88 | 83-86 | 51-58 / 59-60 |
-| `rewrite_2f` | 30 | 81-85 | 82-85 | 88 / 70-71 |
-| `rewrite_1384`: 170 B each way every frame | 10 | 87-88 | 86-87 | 38-39 / 40-41 |
-| `rewrite_1384` | 20 | 82-85 | 82-85 | 58-59 / 59-60 |
-| `rewrite_1384` | 30 | 82-86 | 81-85 | 68-69 / 70-71 |
+| `rewrite_2f`: 215 B down every 2 frames, no downlink ACK wait | 20 | 87-88 | 83-86 | 79-87 / 81 |
+| `rewrite_2f` | 30 | 81-85 | 82-85 | 109 / 100 |
+| `rewrite_1384`: 170 B each way every frame | 10 | 87-89 | 86-87 | 69 / 61 |
+| `rewrite_1384` | 20 | 82-85 | 82-85 | 89 / 81 |
+| `rewrite_1384` | 30 | 82-86 | 81-85 | 99 / 100 |
 
-Read these with two warnings. They are scenarios, not bounds: what the hardware allows has not been measured. And
+**Neither of these two towers fits what upstream has today** (from source figures, not measured; ARCHITECTURE 6.2). Both need a
+second 8.6 KB control buffer and new downlink encoder work, with about 500 bytes of heap spare. With today's
+builder, control regions and the PBCH alone take 7.8 to 9.6 ms of every 10 ms of core 0 on `rewrite_1384`, and
+13.2 to 15.9 ms of every 20 ms on `rewrite_2f`, before decoding, encoding and staging. No replacement has been
+shown, and the model prices none of this.
+
+Read the figures also with two warnings. They are scenarios, not bounds: what the hardware allows has not been measured. And
 they assume the phone conceals lost packets (G.711 with Appendix I, Bpl 25.1). Without concealment (Bpl 4.3) none
 of them reaches 70 in both directions. The voice score inputs and their sources are in `sim/link_model.py`.
 
@@ -78,7 +87,7 @@ No loss, seed 1. Times in ms from request to final answer, as the phone sees the
 
 | Tower | REGISTER | INVITE to 200 | BYE | RTP sent / reached stub / came back | RTP round trip, median / p95 |
 |---|--:|--:|--:|--:|--:|
-| current, d = 0 | 220 | 500 | 180 | 500 / 279 / 68 | 350 / 380 |
+| current, d = 0 (optimistic bound) | 220 | 500 | 180 | 500 / 279 / 68 | 350 / 380 |
 | current, d = 1 | 280 | 590 | 200 | 500 / 166 / 40 | 470 / 520 |
 | current, d = 2 | 300 | 660 | 230 | 500 / 166 / 40 | 480 / 530 |
 | `rewrite_2f` (hypothetical) | 80 | 140 | 80 | 500 / 500 / 500 | 50 / 50 |
@@ -92,6 +101,11 @@ cost a SIP retransmission (up to two transmissions per request) and 7 to 24 of 5
 
 What these runs assume, all in the design's favour unless measurement says otherwise:
 
+- The phone sends no background traffic. Upstream recorded a phone sending 71 packets, 23.5 kB, in 5 s
+  (`components/tower/core/host/conn_test.c:564`). With a burst of 71 refused TCP SYNs of 105 bytes added (`--burst`,
+  no loss, seed 1; lighter in bytes than the recorded one), REGISTER takes 360 / 540 / 740 ms at d = 0 / 1 / 2
+  instead of 220 / 280 / 300, and INVITE 900 / 1520 / 1860 instead of 500 / 590 / 660, with one SIP retransmission
+  of each at d = 1 and 2. The calls still complete.
 - The phone uses an MTU of 254 and fragments its own datagrams. Upstream's Attach Accept sends no MTU
   (ARCHITECTURE 4.3), and no phone has been checked.
 - SIP messages of 450 to 680 bytes. No real app was captured; real messages are probably larger.
@@ -111,27 +125,35 @@ What these runs assume, all in the design's favour unless measurement says other
 3. **Fixed during integration:** two stray fragments from any LAN host could hold both reassembly slots for 15 s
    and block the PBX's fragmented datagrams. A LAN fragment whose source and protocol no rule names is now dropped
    before it takes a slot. A permitted host, or one spoofing its address, can still fill them.
-4. ARCHITECTURE 4.2 gave two downlink figures one frame short (upstream moves a grant whenever it falls on the
+4. **Fixed after review:** an ICMP error quoting a live flow is forwarded whoever sends it; it was forwarded at any
+   length, up to 4096 bytes, and is now cut to 576. A LAN host could also take all 32 flow entries and block the
+   phone's SIP for as long as it kept sending; LAN-started flows are now limited to 24.
+5. ARCHITECTURE 4.2 gave two downlink figures one frame short (upstream moves a grant whenever it falls on the
    same HARQ process as the last, `core/tower_conn.h:92`). Corrected.
 
 ## What was run
 
 On Windows 11 with MSVC (Visual Studio 2022 Build Tools), `/W4 /WX`:
 
-- `tools\hosttest.cmd`: 9 of 9 ctest entries passed. Gateway checks: api 244, checksum 12, flow 1069, input 353,
-  policy 784, queue 532, fuzz 18,664,033 over 3,000,000 inputs with a fixed seed.
+- `tools\hosttest.cmd`: 9 of 9 ctest entries passed. Gateway checks: api 244, checksum 12, flow 1348, input 353,
+  policy 784, queue 532, fuzz 18,664,022 over 3,000,000 inputs with a fixed seed.
 - With `POCKET_CELL_ASAN=1`: 8 of 8 passed. The end-to-end test is not built in that configuration.
 - `sizeof(struct cg)` is 94,340 bytes on x64, of a 114,688-byte storage. Not measured for the ESP32-S3.
 
-Not run: any GCC build, the CI workflow, any ESP-IDF build, any radio, board, phone or pocket-dial. The gateway
-and most of its tests were written by the same author; there has been no independent review.
+Compile only (`-c`, no link, nothing run): the gateway sources, the C tests and the e2e shim with the flags of
+`host/CMakeLists.txt` under the cross GCC 15.2.0 that ESP-IDF installs, `xtensa-esp32s3-elf-gcc` and
+`riscv32-esp-elf-gcc` (also with `-march=rv64imafdc -mabi=lp64d`), at `-O0` and `-O2`: no errors.
+
+Not run: any linked GCC build, the CI workflow (GCC 13 on ubuntu-24.04), any ESP-IDF build, any radio, board,
+phone or pocket-dial. The gateway and most of its tests were written by the same author. One round of review by
+other automated agents followed; there has been no independent human or security review.
 
 ## Reproducing the numbers
 
 ```
 tools\hosttest.cmd build-host
 py -3 -B sim/link_model.py                      (also --seed N, --seconds N, --loss F, --json)
-py -3 -B host/e2e/e2e_call.py build-host\cg_e2e_shim.dll      (also --seed N, --loss 0.01)
+py -3 -B host/e2e/e2e_call.py build-host\cg_e2e_shim.dll      (also --seed N, --loss 0.01, --burst)
 ```
 
 The ranges over seeds come from repeating these with `--seed`. Finding 1's arrival times come from
@@ -144,4 +166,5 @@ No radio is needed for any of these.
 1. S3: register the intended SIP app to pocket-dial on an ordinary network and capture the message sizes.
 2. S4: a Linux TUN adapter for the gateway, and a softphone at MTU 254 routed through it to pocket-dial.
 3. Owner decision (G1): drop voice and aim for registration, signalling and small data, or fund a tower
-   scheduler rewrite whose feasibility is unknown.
+   scheduler rewrite whose feasibility is unknown. The modelled towers that pass do not fit today's control-region
+   builder or heap (G1 above).

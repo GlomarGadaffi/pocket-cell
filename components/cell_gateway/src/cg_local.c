@@ -312,7 +312,7 @@ cg_verdict_t cg_reply_dns(cg_t *gw, const cg_packet_t *query, uint32_t now_ms)
                                ((found == NULL) ? CG_DNS_NXDOMAIN : 0u)));
     cg_put16(r + 4, 1u);
     cg_put16(r + 6, address_record ? 1u : 0u);
-    cg_put16(r + 8, address_record ? 0u : 1u);
+    cg_put16(r + 8, (uint16_t)(address_record ? 0u : 1u));
     memcpy(r + CG_DNS_HEADER, m + CG_DNS_HEADER, question);
     r += CG_DNS_HEADER + question;
     if (address_record) {

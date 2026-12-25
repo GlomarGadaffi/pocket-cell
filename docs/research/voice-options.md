@@ -28,7 +28,8 @@ for the frequencies.
 3. **A forwarding hook alone is not enough.** Three further limits block a call to pocket-dial:
    - The tower carries at most a 254-byte IP packet (calc from `tower_attach.h:43`).
    - pocket-dial relays only G.711 and G.722, about 80 kbit/s of IP each way at 20 ms.
-   - The tower's downlink tops out near 37 kbit/s of packet data before acknowledgement waits (calc).
+   - The tower's downlink tops out near 18.4 kbit/s of packet data before acknowledgement waits: at most one new
+     46-byte block every second frame (calc from `enb_m4.c:170` and `:291`).
 4. **So the answer to "can it carry a call to pocket-dial" is: not with the tower as it is.** The tower
    must be changed, or a transcoding element must be added. The host-side IP gateway is still needed
    in every case.
@@ -98,7 +99,7 @@ from the phone's own dialer will try fallback and fail. **Do not expect the dial
 | Item | Value | Where |
 |---|---|---|
 | Duplex | One radio, sends and listens in turns; 10 ms frames | upstream `docs/how-it-works.md:47-49` |
-| Downlink connection block | 408 bits (51 bytes), in subframe 5, so at most one per frame | `tower_conn.h:13`, `enb_m4.h` header comment |
+| Downlink connection block | 408 bits (51 bytes), in subframe 5; a new one at best every second frame | `tower_conn.h:13`, `enb_m4.c:170`, `:291` |
 | Uplink grant | 1384 bits (173 bytes); one outstanding at a time; none while a downlink block is pending | `enb_m4.c:57`, `:242-248` |
 | Scheduling request | One occasion per 10 ms | `enb_m4.c:46` |
 | Bearer | One data bearer, RLC AM, no ROHC | `tower_attach.c:236-247` |
@@ -113,8 +114,9 @@ Upstream states no throughput, latency or jitter figure that I found. The capaci
 calculations, not measurements.
 
 Data bytes per downlink block: 51 - 1 (MAC) - 2 (spare MAC subheader room the tower reserves) - 2
-(RLC AM) = 46 (calc from `tower_attach.c:728` and `:756`). At one block per frame this is 36.8 kbit/s
-of PDCP data, and real figures are lower.
+(RLC AM) = 46 (calc from `tower_attach.c:728` and `:756`). A block on air takes two frames: it is marked busy
+two frames ahead (`enb_m4.c:170`) and the scheduler's wake is skipped meanwhile (`:291`). That is at most
+50 blocks/s, or 18.4 kbit/s of PDCP data, and real figures are lower.
 
 Data bytes per uplink grant: about 170 (calc: 173 less MAC and RLC headers, assumed 3 bytes).
 
@@ -130,40 +132,41 @@ narrowband range (<https://www.rfc-editor.org/rfc/rfc7587>), with constant bitra
 <https://www.rfc-editor.org/rfc/rfc3095>) and adds 2 bytes PDCP. The tower has no ROHC.
 
 "Blocks needed" is downlink blocks per second for one direction, ignoring acknowledgements and losses;
-the tower has at most 100. "Stop-and-wait limit" is the packet rate the tower could reach if each
-packet takes its blocks plus **2 frames for the acknowledgement (assumed, not measured)**.
+the tower has at most 50 blocks/s. "Stop-and-wait limit" is the packet rate the tower could reach downlink, one
+direction, no loss, with a decode delay d of 0 / 1 / 2 frames (ARCHITECTURE section 4.2; d is not recorded for
+the chip).
 
 | Codec | ptime ms | Payload B | IP B | IP kbit/s | With ROHC, B (kbit/s) | Packets/s | Blocks per packet | Blocks needed/s | With ROHC, blocks/s | Stop-and-wait limit, packets/s |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| G.711 | 20 | 160 | 200 | 80.0 | 165 (66.0) | 50.0 | 5 | 250 | 200 | 14 |
+| G.711 | 20 | 160 | 200 | 80.0 | 165 (66.0) | 50.0 | 5 | 250 | 200 | 9.1 / 7.7 / 7.7 |
 | G.711 | 40 | 320 | 360 | 72.0 | 325 (65.0) | 25.0 | over 254 B | - | - | - |
 | G.711 | 60 | 480 | 520 | 69.3 | 485 (64.7) | 16.7 | over 254 B | - | - | - |
-| G.729 | 20 | 20 | 60 | 24.0 | 25 (10.0) | 50.0 | 2 | 100 | 50 | 25 |
-| G.729 | 40 | 40 | 80 | 16.0 | 45 (9.0) | 25.0 | 2 | 50 | 25 | 25 |
-| G.729 | 60 | 60 | 100 | 13.3 | 65 (8.7) | 16.7 | 3 | 50 | 33 | 20 |
-| AMR 12.2 | 20 | 32 | 72 | 28.8 | 37 (14.8) | 50.0 | 2 | 100 | 50 | 25 |
-| AMR 12.2 | 40 | 63 | 103 | 20.6 | 68 (13.6) | 25.0 | 3 | 75 | 50 | 20 |
-| AMR 12.2 | 60 | 95 | 135 | 18.0 | 100 (13.3) | 16.7 | 3 | 50 | 50 | 20 |
-| AMR 4.75 | 20 | 14 | 54 | 21.6 | 19 (7.6) | 50.0 | 2 | 100 | 50 | 25 |
-| AMR 4.75 | 40 | 26 | 66 | 13.2 | 31 (6.2) | 25.0 | 2 | 50 | 25 | 25 |
-| AMR 4.75 | 60 | 39 | 79 | 10.5 | 44 (5.9) | 16.7 | 2 | 33 | 17 | 25 |
-| Opus 8k | 20 | 20 | 60 | 24.0 | 25 (10.0) | 50.0 | 2 | 100 | 50 | 25 |
-| Opus 8k | 40 | 40 | 80 | 16.0 | 45 (9.0) | 25.0 | 2 | 50 | 25 | 25 |
-| Opus 8k | 60 | 60 | 100 | 13.3 | 65 (8.7) | 16.7 | 3 | 50 | 33 | 20 |
+| G.729 | 20 | 20 | 60 | 24.0 | 25 (10.0) | 50.0 | 2 | 100 | 50 | 20 / 16.7 / 14.3 |
+| G.729 | 40 | 40 | 80 | 16.0 | 45 (9.0) | 25.0 | 2 | 50 | 25 | 20 / 16.7 / 14.3 |
+| G.729 | 60 | 60 | 100 | 13.3 | 65 (8.7) | 16.7 | 3 | 50 | 33 | 14.3 / 11.1 / 11.1 |
+| AMR 12.2 | 20 | 32 | 72 | 28.8 | 37 (14.8) | 50.0 | 2 | 100 | 50 | 20 / 16.7 / 14.3 |
+| AMR 12.2 | 40 | 63 | 103 | 20.6 | 68 (13.6) | 25.0 | 3 | 75 | 50 | 14.3 / 11.1 / 11.1 |
+| AMR 12.2 | 60 | 95 | 135 | 18.0 | 100 (13.3) | 16.7 | 3 | 50 | 50 | 14.3 / 11.1 / 11.1 |
+| AMR 4.75 | 20 | 14 | 54 | 21.6 | 19 (7.6) | 50.0 | 2 | 100 | 50 | 20 / 16.7 / 14.3 |
+| AMR 4.75 | 40 | 26 | 66 | 13.2 | 31 (6.2) | 25.0 | 2 | 50 | 25 | 20 / 16.7 / 14.3 |
+| AMR 4.75 | 60 | 39 | 79 | 10.5 | 44 (5.9) | 16.7 | 2 | 33 | 17 | 20 / 16.7 / 14.3 |
+| Opus 8k | 20 | 20 | 60 | 24.0 | 25 (10.0) | 50.0 | 2 | 100 | 50 | 20 / 16.7 / 14.3 |
+| Opus 8k | 40 | 40 | 80 | 16.0 | 45 (9.0) | 25.0 | 2 | 50 | 25 | 20 / 16.7 / 14.3 |
+| Opus 8k | 60 | 60 | 100 | 13.3 | 65 (8.7) | 16.7 | 3 | 50 | 33 | 14.3 / 11.1 / 11.1 |
 
 RTCP is not included.
 
 Reading the table:
 
-- **G.711 cannot fit**, by a factor of about 2.5 in downlink blocks, before the uplink or
+- **G.711 cannot fit**, by a factor of about 5 in downlink blocks, before the uplink or
   acknowledgements are counted. In the uplink a 202-byte PDCP PDU also needs two grants. G.722 has the
   same bitrate.
-- **Low-rate codecs are marginal at best.** In the last column only the 60 ms rows of G.729, AMR and
-  Opus have margin over their packet rate; the 20 ms rows fail and the 40 ms rows fail or have none.
-  Uplink grants compete with the same downlink. pocket-dial relays none of these codecs.
+- **Low-rate codecs do not fit either.** In the last column every 20 ms and 40 ms row fails. Of the 60 ms rows
+  (16.7 packets/s) only AMR 4.75 has margin, at d = 0 (20/s); at d = 1 it has none. Uplink grants compete with
+  the same downlink. pocket-dial relays none of these codecs.
 - **What the tower would need for G.711 at 20 ms** (calc): about 205 bytes (1,640 bits) down every
-  20 ms, so blocks roughly four times today's size at half the frames, plus RLC UM or several SDUs in
-  flight, plus at least 100 uplink grants per second at today's size or a larger grant. Whether the S3
+  20 ms, so blocks roughly 4.5 times today's size at today's best rate of one every two frames, plus RLC UM or
+  several SDUs in flight, plus at least 100 uplink grants per second at today's size or a larger grant. Whether the S3
   can do this is unknown.
 
 ## Signalling size
@@ -249,7 +252,8 @@ Design points that follow from the above:
 - **Route, do not NAT.** SIP and SDP carry addresses and pocket-dial has NAT traversal off. The wired
   side needs a route to the phone's subnet (the tower hands out 10.45.0.2, `enb_m4.c:133`).
 - Accept only the attached phone's source address, and forward only to the configured PBX and media
-  peers. No internet, so the phone's background traffic never takes radio capacity.
+  peers. No internet, so the phone's background traffic does not reach the LAN. It still takes radio capacity:
+  uplink for each packet and downlink for each refusal sent back (RESULTS, "End to end").
 - Reassemble toward the LAN; fragment toward the phone to a configurable limit.
 - Bounded queues with voice first, and drop the oldest voice packet rather than queue it.
 - Negative DNS, TCP RST and ICMP unreachable for everything else.

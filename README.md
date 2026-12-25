@@ -24,7 +24,7 @@ numbers and the go or no-go for each gate are in [`docs/RESULTS.md`](docs/RESULT
 
 | Shown, on a PC | Not shown |
 |---|---|
-| `cell_gateway` passes its host tests with MSVC, with and without AddressSanitizer | Any GCC or ESP32-S3 build of it |
+| `cell_gateway` passes its host tests with MSVC, with and without AddressSanitizer | Any GCC or ESP32-S3 build of it that was linked or run |
 | A simulated phone registers and calls a SIP echo stub through the real gateway code | Any real phone, SIP app, pocket-dial or network stack |
 | A link model reproduces, within 15 %, figures recorded from upstream's own host model | Anything measured on a radio: every radio figure is a model |
 | | The tower forwarding hook, the tunnel to it and the LAN adapter: none is written |
@@ -66,10 +66,17 @@ The model's report: `py -3 -B sim/link_model.py` (`python3` on Linux).
 
 ## Limits of the gateway
 
-One phone. IPv4 only, no IP options, ICMP, TCP and UDP. Datagrams up to 4096 bytes, 32 flows, 8 rules. It forwards
-nothing that no rule permits. Voice goes ahead of SIP, so on a link too slow for the voice, SIP waits. A permitted
-or address-spoofing LAN host can fill the reassembly slots. It has had no independent security review. The full
-contract is in [`cell_gateway.h`](components/cell_gateway/include/cell_gateway.h).
+One phone. IPv4 only, no IP options, ICMP, TCP and UDP. Datagrams up to 4096 bytes, 32 flows, 8 rules. A new flow
+needs a rule, and packets of a live flow pass in both directions.
+
+**One exception to the rules:** an ICMP error (types 3, 11, 12) that quotes a live flow is forwarded whoever sends
+it. The sender must know or guess the flow's addresses and ports. At most 576 bytes of it are forwarded, including
+whatever it carries past the quote.
+
+Voice goes ahead of SIP, so on a link too slow for the voice, SIP waits. A permitted or address-spoofing LAN host
+can fill the reassembly slots, and 24 of the 32 flow entries, which blocks new flows from the LAN; the other 8 stay
+for flows the phone starts. It has had no independent security review. The full contract is in
+[`cell_gateway.h`](components/cell_gateway/include/cell_gateway.h).
 
 ## Licence
 

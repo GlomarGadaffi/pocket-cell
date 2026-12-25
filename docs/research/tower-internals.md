@@ -145,7 +145,8 @@ One radio, so the cell cannot receive while it transmits. SIB2 declares subframe
 - `aes_128_encrypt_block` allocates and frees a context for every 16-byte block (`core/tower_crypto.c`). The
   user-plane data path therefore uses the heap after init.
 - Core 1 is the radio's. On core 0 the PBCH builder takes about 3 ms per 10 ms frame
-  (`enb_stream.c:786`), and decodes take more. Console output stalls radio turns (`enb_m4.c:649`).
+  (`enb_stream.c:786`), and decodes take more. Each control region, a block's or a grant's, takes 2.4 to 3.3 ms
+  (`enb_stream.h:65`). Console output stalls radio turns (`enb_m4.c:649`).
 - The LAN link is an open problem. The ESP32-S3 has no Ethernet MAC and its radio is in use, so it needs an SPI
   Ethernet chip or a serial path over USB (assumed; neither was studied for RAM, pins or timing).
 
@@ -159,7 +160,9 @@ One radio, so the cell cannot receive while it transmits. SIB2 declares subframe
 | Down | 408 bits (46 bytes of SDU) | every 2nd frame | 18 kbit/s of IP |
 
 The uplink ceiling assumes decode and grant both finish within one frame. Decode time on the chip is printed by
-the firmware but not recorded in the repo.
+the firmware but not recorded in the repo. Building the grant's control region alone takes 2.4 to 3.3 ms of that
+frame (`enb/proto_stream/enb_stream.h:65`, upstream's figure), which leaves about 0.4 to 1.3 ms after subframe 6
+for the front end and the decode (calc), so this ceiling is probably not reachable.
 
 ### Simulated: ping round trip to the tower
 

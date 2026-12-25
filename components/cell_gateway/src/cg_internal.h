@@ -100,6 +100,8 @@ struct cg {
     cg_buffers_t buffers[CG_SIDE_COUNT]; /* by output side */
 };
 
+_Static_assert(CG_MAX_LAN_FLOWS < CG_MAX_FLOWS, "no flow entry is left for the phone");
+
 _Static_assert(sizeof(struct cg) <= CG_STORAGE_BYTES, "CG_STORAGE_BYTES is too small");
 
 /* A whole datagram with a 20 byte header that has passed steps 1 to 5. */
@@ -162,7 +164,7 @@ bool cg_rule_permits(const cg_t *gw, uint32_t address, uint8_t protocol, uint16_
 bool cg_rule_names(const cg_t *gw, uint32_t address, uint8_t protocol);
 bool cg_forward_to_phone(const cg_t *gw, uint8_t protocol, uint16_t lan_port, uint16_t *phone_port);
 cg_flow_t *cg_flow_find(cg_t *gw, const cg_flow_t *key, cg_side_t key_side);
-cg_flow_t *cg_flow_free_entry(cg_t *gw);
+cg_flow_t *cg_flow_free_entry(cg_t *gw, cg_side_t starter);
 bool cg_nat_pick(cg_t *gw, const cg_flow_t *flow, uint16_t *lan_port);
 void cg_flow_note(cg_flow_t *flow, const cg_packet_t *packet, uint32_t now_ms);
 

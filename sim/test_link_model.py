@@ -308,6 +308,14 @@ class Score(unittest.TestCase):
         # Id = 0.024 * 75; Ie,eff = 95 * 40 / (40 + 25.1)
         self.assertAlmostEqual(s.r_factor, 93.2 - 1.8 - 95 * 40 / 65.1, places=6)
 
+    def test_one_way_delay_includes_the_jitter_buffer(self):
+        # Delays 10, 10, 12, 14 ms: everything is played 10 + 40 = 50 ms after it was sent, so one way is
+        # 20 (packetisation) + 5 (gateway and LAN) + 50 = 75 ms, although no packet took over 14 ms to arrive.
+        packets = [lm.Packet("dl", i, 200, i * 20_000, True, i * 20_000 + d * 1000)
+                   for i, d in enumerate((10, 10, 12, 14))]
+        s = lm.stream_stats(packets, codec("G.711", 20), 40)
+        self.assertEqual((s.delay_ms_p95, s.mouth_to_ear_ms, s.one_way_ms_p95), (14, 75, 75))
+
     def test_rfc3550_jitter(self):
         # D = 16, J = 1; D = -16, J = 1 + 15 / 16
         self.assertAlmostEqual(lm.jitter([10, 26, 10]), 1.9375)
@@ -344,7 +352,7 @@ class Calls(unittest.TestCase):
             self.assertEqual((s.lost_fraction, s.late_fraction), (0.0, 0.0))
             self.assertLess(s.delay_ms_max, 60)
             self.assertGreater(s.r_factor, 85)
-            self.assertAlmostEqual(s.one_way_ms_p95, 20 + 0 + 5 + s.delay_ms_p95)
+            self.assertEqual(s.one_way_ms_p95, s.mouth_to_ear_ms)    # no packet is later than the playout point
         self.assertTrue(lm.g1_pass(c, r))
 
     def test_g1_needs_a_relayable_codec_and_both_directions(self):
@@ -381,11 +389,29 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(len(doc["results"]), len(lm.CODECS) * len(lm.PRESETS))
         self.assertIn("not bounds", " ".join(doc["notes"]))
         self.assertEqual(set(doc["g1"]["passing"]), set(lm.PRESETS))
+        notes = " ".join(doc["notes"])
+        # What stands against the presets that pass, from upstream: a control region takes 2.4 to 3.3 ms
+        # (enb_stream.h:65) and the heap has about 500 bytes to spare (enb_m4.c:700).
+        for words in ("2.4 to 3.3 ms", "500 bytes", "second 8.6 KB", "rewrite_2f", "tower_d0 is an optimistic bound"):
+            self.assertIn(words, notes)
 
     def test_table(self):
         text = self.run_main("--seconds", "3")
         for word in (*lm.PRESETS, "G1", "not bounds", "G.711 20"):
             self.assertIn(word, text)
+
+
+class Documents(unittest.TestCase):
+    def test_voice_note_states_the_downlink_ceiling(self):
+        # At most one new 46-byte block every second 10 ms frame (upstream enb_m4.c:170 and :291):
+        # 46 * 8 bit / 20 ms = 18.4 kbit/s, 50 blocks a second, and G.711 at 20 ms needs 250.
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "research", "voice-options.md")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        for right in ("18.4 kbit/s", "50 blocks/s", "about 5"):
+            self.assertIn(right, text)
+        for wrong in ("37 kbit/s", "36.8 kbit/s", "at most one per frame", "at most 100", "about 2.5"):
+            self.assertNotIn(wrong, text)
 
 
 if __name__ == "__main__":

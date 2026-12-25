@@ -37,6 +37,8 @@
 #define CG_DNS_NAME_BYTES       64u     /* dotted text including the NUL */
 #define CG_MAX_FORWARDS         4u
 #define CG_MAX_FLOWS            32u     /* shared by UDP, TCP and ICMP echo */
+#define CG_MAX_LAN_FLOWS        24u     /* of those, started from the LAN; the rest stay for the phone's own */
+#define CG_ICMP_ERROR_MAX       576u    /* a longer ICMP error is cut to this before it is forwarded */
 #define CG_MAX_DATAGRAM         4096u   /* largest IPv4 packet accepted or reassembled, header included */
 #define CG_REASSEMBLY_PER_SIDE  2u      /* datagrams in reassembly at once, per input side */
 #define CG_VOICE_QUEUE_DEPTH    8u      /* datagrams per output side */
@@ -218,12 +220,15 @@ cg_status_t cg_init(cg_storage_t *storage, const cg_config_t *config, cg_t **out
  *     needs a rule matching destination address, protocol and destination port; a new flow from the LAN needs a
  *     rule matching source address, protocol and source port (in NAT mode also a forward). Only an ICMP echo
  *     request starts an ICMP flow (flows are keyed by echo identifier). ICMP errors (types 3, 11, 12) are
- *     permitted only when the packet they quote belongs to a live flow; all other ICMP types are POLICY.
+ *     permitted only when the packet they quote belongs to a live flow; all other ICMP types are POLICY. No rule
+ *     has to name an ICMP error's sender: any source that passes step 3 and knows a live flow's addresses and ports
+ *     can send one (a fragmented one still has to pass step 4).
  *     A denied packet from the phone: TCP gets a RST (RFC 9293 3.10.7.1; never in answer to a RST), UDP gets
  *     ICMP 3/3 from gw_phone_ip quoting the IP header and 8 bytes, anything else is silent. A denied packet from
  *     the LAN is always silent.
  *  8. TTL. A packet to be forwarded with TTL <= 1: DROP_TTL, with ICMP 11/0 to the sender.
- *  9. Flow and NAT. A new flow takes a free or expired entry; a live entry is never evicted (TABLE_FULL). The entry
+ *  9. Flow and NAT. A new flow takes a free or expired entry; a live entry is never evicted (TABLE_FULL). A new
+ *     flow from the LAN is also TABLE_FULL while CG_MAX_LAN_FLOWS live flows were started from the LAN. The entry
  *     is made or refreshed only when the packet is queued, so a TOO_BIG or QUEUE_FULL drop leaves the table as it
  *     was. In NAT mode a flow the phone starts from a port that a forward delivers to leaves from that forward's
  *     lan_port, so a forward works both ways. Otherwise it keeps the phone's port or echo id when that is free
@@ -234,8 +239,9 @@ cg_status_t cg_init(cg_storage_t *storage, const cg_config_t *config, cg_t **out
  *     from each side or a RST. A flow or slot whose age equals its timeout is still alive; 1 ms older it is
  *     expired, and an expired flow never matches, whether or not cg_tick has run.
  * 10. Rewrite. TTL minus 1; NAT addresses and ports; in a TCP SYN an MSS option larger than
- *     min(phone_mtu, lan_mtu) - 40 is lowered to it. All checksums are updated; a UDP checksum of 0 stays 0 and
- *     a UDP checksum that computes to 0 is written 0xffff.
+ *     min(phone_mtu, lan_mtu) - 40 is lowered to it. An ICMP error longer than CG_ICMP_ERROR_MAX is cut to that
+ *     length (RFC 1812 4.3.2.3: an ICMP error should not exceed 576 bytes). All checksums are updated; a UDP
+ *     checksum of 0 stays 0 and a UDP checksum that computes to 0 is written 0xffff.
  * 11. MTU. DF set and the packet larger than the output MTU: DROP_TOO_BIG with ICMP 3/4 carrying that MTU
  *     (RFC 1191). Without DF it is fragmented at output time.
  * 12. Queue. The class comes from the phone's and the peer's port, which NAT does not change. Voice: when full the

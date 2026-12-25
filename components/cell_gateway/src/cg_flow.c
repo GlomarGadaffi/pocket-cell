@@ -127,15 +127,22 @@ cg_flow_t *cg_flow_find(cg_t *gw, const cg_flow_t *key, cg_side_t key_side)
     return NULL;
 }
 
-cg_flow_t *cg_flow_free_entry(cg_t *gw)
+/* An entry for a new flow that `starter` begins, or NULL. The LAN side may hold only CG_MAX_LAN_FLOWS of them, so
+ * that a LAN host cannot keep the phone from starting a flow of its own. */
+cg_flow_t *cg_flow_free_entry(cg_t *gw, cg_side_t starter)
 {
+    cg_flow_t *entry = NULL;
+    size_t from_lan = 0;
     size_t i;
     for (i = 0; i < CG_MAX_FLOWS; i++) {
-        if (gw->flows[i].protocol == 0u) {
-            return &gw->flows[i];
+        cg_flow_t *f = &gw->flows[i];
+        if (f->protocol == 0u) {
+            entry = (entry == NULL) ? f : entry;
+        } else if (f->initiator == (uint8_t)CG_SIDE_LAN) {
+            from_lan++;
         }
     }
-    return NULL;
+    return (starter == CG_SIDE_LAN && from_lan >= CG_MAX_LAN_FLOWS) ? NULL : entry;
 }
 
 static bool lan_port_free(const cg_t *gw, const cg_flow_t *flow, uint16_t port)

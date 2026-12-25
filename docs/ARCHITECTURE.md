@@ -71,7 +71,7 @@ Checked against the source. Where the notes disagree with this table, this table
 
 | Claim | Resolution |
 |---|---|
-| `voice-options.md`: downlink "at most one per frame", about 37 kbit/s, 100 blocks/s | Wrong. At most one new data block per **two** frames: `send_dcch` sets `msg4_until` two frames ahead (`enb/m4/enb_m4.c:170`) and `gap()` then skips the subframe-1 capture that wakes the scheduler (`:291`). Ceiling 50 blocks/s, 18.4 kbit/s of SDU. `tower-internals.md` is right |
+| `voice-options.md` as first written (since corrected there): downlink "at most one per frame", about 37 kbit/s, 100 blocks/s | Wrong. At most one new data block per **two** frames: `send_dcch` sets `msg4_until` two frames ahead (`enb/m4/enb_m4.c:170`) and `gap()` then skips the subframe-1 capture that wakes the scheduler (`:291`). Ceiling 50 blocks/s, 18.4 kbit/s of SDU. `tower-internals.md` is right |
 | So G.711 is over capacity "by about 2.5 times" | About **5 times** before acknowledgements: 250 blocks/s needed, 50 available |
 | `voice-options.md`: stop-and-wait costs blocks plus 2 frames | A k-block packet takes `2(k-1) + 3 + d` frames, d = decode delay (section 4.2) |
 | `tower-internals.md`: SIP over TCP with the MSS clamped to 214 might pass | No use for this PBX: pocket-dial is UDP only (`docs/PHONE_COMPATIBILITY.md`, "Transport"). MSS clamping is kept for other TCP |
@@ -118,6 +118,12 @@ The uplink makes it worse in two ways:
 
 Uplink alone: one grant per `1 + d` frames, about 170 bytes of SDU each: 136 / 68 / 45 kbit/s at d = 0 / 1 / 2.
 G.711 at 20 ms needs about 80 kbit/s, so **the uplink also fails unless d = 0**. d on the chip is not recorded.
+
+**d = 0 is an optimistic bound, probably not reachable** (calc, not measured). d counts only decoding. A granted
+block's subframe 6 ends 7.0 ms into its frame, and for a grant in the next frame the firmware must also finish
+building that grant's control region by 10.7 ms (`enb/m4/enb_m4.c:260-268`). Upstream records 2.4 to 3.3 ms for
+that build (`enb/proto_stream/enb_stream.h:65`), which leaves about 0.4 to 1.3 ms for the front end, the turbo
+decode and the uplink processing, and `pump()` may build a downlink block first (`enb_m4.c:461`).
 
 ### 4.3 MTU
 
@@ -256,13 +262,27 @@ the tower's own 448-byte drop-tail queue for comparison.
 
 | Name | Meaning | Status |
 |---|---|---|
-| `tower_d0`, `tower_d1`, `tower_d2` | current code: 46 B down per 2 frames, 170 B up, AM, MTU 254 | code; d assumed |
+| `tower_d0`, `tower_d1`, `tower_d2` | current code: 46 B down per 2 frames, 170 B up, AM, MTU 254 | code; d assumed; `tower_d0` is an optimistic bound (section 4.2) |
 | `tower_um` | as `tower_d1` with RLC UM: no downlink STATUS wait | hypothetical |
-| `rewrite_2f` | 215 B (about 1750 bit) down per 2 frames, UM, concatenation, grant each frame alongside it, d = 0, MTU 1500 | hypothetical |
-| `rewrite_1384` | 170 B down **and** 170 B up every frame, otherwise as above | hypothetical upper case; needs a second 8.6 KB control buffer and DL encoder work (`enb_sib1.h:27` stops at 488 bits) |
+| `rewrite_2f` | 215 B (1720 bit) down per 2 frames, UM, concatenation, grant each frame alongside it, d = 0, MTU 1500 | hypothetical; needs a second 8.6 KB control buffer and DL encoder work (`enb/enb_sib1.h:27` stops at 488 bits) |
+| `rewrite_1384` | 170 B down **and** 170 B up every frame, otherwise as above | hypothetical upper case; the same buffer and encoder work |
 
 No one has measured what the hardware allows. The two `rewrite` presets are scenarios, not bounds, and the
 output must say so.
+
+**Neither `rewrite` preset fits today's tower**, and the model prices no CPU time or RAM, so it cannot show this
+(calc from source figures, not measured):
+
+- RAM: one 8.6 KB control buffer serves blocks and grants (`enb/proto_stream/enb_stream.h:56`), so a grant beside
+  a block needs a second one. About 500 bytes of heap are spare (`enb/m4/enb_m4.c:700`).
+- CPU on core 0: with today's builder a control region takes 2.4 to 3.3 ms (`enb_stream.h:63-65`; the grant's
+  DCI is rebuilt for every grant, `enb_m4.c:249-264`) and the PBCH about 3 ms a frame
+  (`enb/proto_stream/enb_stream.c:786`). `rewrite_1384` needs a grant, a block and a PBCH in each frame: 7.8 to
+  9.6 ms of every 10 ms. `rewrite_2f` with G.711 at 20 ms needs 2 grants (202 bytes per 20 ms against 170 per
+  grant), 1 block and 2 PBCH per 20 ms: 13.2 to 15.9 ms. Uplink decode, downlink encode and the stager, also on
+  core 0, come on top.
+
+A new builder might cache the regions or build them faster. None has been written or shown.
 
 **Voice score** (ITU-T G.107 E-model, reduced; recalled, the implementer checks it and cites what was checked):
 `R = 93.2 - Id - Ie_eff`, `Id = 0.024 d + 0.11 (d - 177.3) [d > 177.3]` (Cole and Rosenbluth, 2001),
@@ -272,6 +292,9 @@ d is mouth to ear: ptime + lookahead + network delay to the playout point + 5 ms
 playout point is the smallest network delay seen plus the jitter buffer. Ie and Bpl come from G.113 Appendix I
 where it has the codec; any other value is marked assumed in `ie_source`. G.722 is wideband and outside this
 formula: report it with the G.711 numbers for transport and no score. Jitter is RFC 3550 section 6.4.1.
+
+The one-way delay that G1 limits (`one_way_ms_p95`) is the same sum as d, with the 95th percentile network delay in
+place of the playout point where that is later.
 
 ## 7. Test strategy
 
