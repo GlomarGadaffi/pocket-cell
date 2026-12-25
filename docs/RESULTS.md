@@ -23,7 +23,7 @@ was tested on a Windows PC with MSVC. No firmware was compiled, and this reposit
 |---|---|---|
 | G0 | May anything transmit? | **No-go.** None of the items in `research/spectrum-safety.md` section 8 is confirmed |
 | G1 | Is voice worth building? | **No-go on the current tower** (simulated). Not passed for any hypothetical tower either |
-| G2 | Does the gateway pass its tests? | **Go** with MSVC, with and without AddressSanitizer. No GCC build has been linked or run (compile only, below): CI will be the first |
+| G2 | Does the gateway pass its tests? | **Go** with MSVC and with GCC on Ubuntu 24.04 (CI), with and without sanitizers |
 | G3 | Do a REGISTER and a call set up through the gateway at MTU 254? | **Not run.** It needs stage S4: a real softphone and pocket-dial. The simulation below says it is plausible |
 | G4 | Does the tower's radio still start with a hook and tunnel added? | **Not run.** Not built |
 
@@ -152,7 +152,7 @@ Compile only (`-c`, no link, nothing run): the gateway sources, the C tests and 
 `host/CMakeLists.txt` under the cross GCC 15.2.0 that ESP-IDF installs, `xtensa-esp32s3-elf-gcc` and
 `riscv32-esp-elf-gcc` (also with `-march=rv64imafdc -mabi=lp64d`), at `-O0` and `-O2`: no errors.
 
-Not run: any linked GCC build, the CI workflow (GCC 13 on ubuntu-24.04), any ESP-IDF build, any radio, board,
+CI has since passed with GCC on ubuntu-24.04. Not run: any ESP-IDF build, any radio, board,
 phone or pocket-dial. The gateway and most of its tests were written by the same author. Two rounds of review by
 other automated agents followed; there has been no independent human or security review.
 
